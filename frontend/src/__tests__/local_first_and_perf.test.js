@@ -44,8 +44,9 @@ test('Native performance guardrails: touch-action manipulation, Chat isolation f
   assert.equal(css.includes('touch-action: manipulation'), true);
 
   const chatSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/Chat.jsx'), 'utf8');
-  // Chat does not subscribe directly to wallet balance or catalogs changes (prevents Chat re-renders when coins update)
-  assert.equal(chatSrc.includes('const { preferences, refreshWallet, updateBalance } = useCosmetics()'), true);
+  // Chat subscribes only to granular preferences context (prevents Chat re-renders when coins/wallet update)
+  assert.equal(chatSrc.includes('useCosmeticsPrefs()'), true);
+  assert.equal(chatSrc.includes('useCosmeticsWallet()'), false);
   assert.equal(chatSrc.includes('idbEnqueueOutbox'), true);
   assert.equal(chatSrc.includes('flushOutbox'), true);
 

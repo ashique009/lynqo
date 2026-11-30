@@ -7,6 +7,20 @@ import { clearMediaCache } from '../utils/mediaUrl';
 
 const AuthContext = createContext(null);
 
+const clearStoredCosmeticPrefs = () => {
+  try {
+    localStorage.removeItem('lynqo_cosmetic_prefs');
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('lynqo_cosmetic_prefs_')) {
+        localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+};
+
 export const shouldClearAuthOnProfileError = (err) => {
   if (!err || !err.status) return false; // Preserve session on offline / network / timeout errors
   if (err.status === 429 || err.status >= 500) return false; // Preserve session on rate limits & server errors
@@ -40,7 +54,7 @@ export const AuthProvider = ({ children }) => {
     clearMediaCache();
     localStorage.removeItem('lynqo_token');
     localStorage.removeItem('lynqo_profile');
-    localStorage.removeItem('lynqo_cosmetic_prefs');
+    clearStoredCosmeticPrefs();
     setToken(null);
     setProfile(null);
     wsService.disconnect();
@@ -111,6 +125,7 @@ export const AuthProvider = ({ children }) => {
         const { token: newToken, profile: newProfile } = res;
         cacheInvalidate();
         clearMediaCache();
+        clearStoredCosmeticPrefs();
         setCacheUserScope(newProfile?.profile_id);
         localStorage.setItem('lynqo_token', newToken);
         localStorage.setItem('lynqo_profile', JSON.stringify(newProfile));
@@ -137,6 +152,7 @@ export const AuthProvider = ({ children }) => {
         const { token: newToken, profile: newProfile, recovery_code } = res;
         cacheInvalidate();
         clearMediaCache();
+        clearStoredCosmeticPrefs();
         setCacheUserScope(newProfile?.profile_id);
         localStorage.setItem('lynqo_token', newToken);
         localStorage.setItem('lynqo_profile', JSON.stringify(newProfile));
@@ -163,6 +179,7 @@ export const AuthProvider = ({ children }) => {
         const { token: newToken, profile: recoveredProfile, new_recovery_code } = res;
         cacheInvalidate();
         clearMediaCache();
+        clearStoredCosmeticPrefs();
         setCacheUserScope(recoveredProfile?.profile_id);
         localStorage.setItem('lynqo_token', newToken);
         localStorage.setItem('lynqo_profile', JSON.stringify(recoveredProfile));

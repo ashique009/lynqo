@@ -34,13 +34,14 @@ export const gameService = {
   requestRematch: (sessionId) =>
     apiClient.post(`/api/games/${sessionId}/rematch/`, {}),
 
-  getWallet: () =>
-    apiClient.get('/api/games/rewards/wallet/'),
+  getWallet: ({ includeCatalogs = true } = {}) =>
+    apiClient.get(`/api/games/rewards/wallet/${includeCatalogs ? '' : '?include_catalogs=0'}`),
 
-  unlockCosmetic: (category, itemKey) =>
+  unlockCosmetic: (category, itemKey, autoEquip = false) =>
     apiClient.post('/api/games/rewards/cosmetics/unlock/', {
       category,
       item_key: itemKey,
+      auto_equip: autoEquip,
     }),
 
   equipCosmetic: (category, itemKey) =>

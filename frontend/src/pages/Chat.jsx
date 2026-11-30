@@ -3,7 +3,7 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { Trash2, Copy, Edit2, Reply } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { useCosmetics } from '../context/CosmeticsContext';
+import { useCosmeticsPrefs, DEFAULT_CATALOGS } from '../context/CosmeticsContext';
 import { chatService } from '../services/chatService';
 import { gameService } from '../services/gameService';
 import { wsService } from '../services/websocketService';
@@ -36,7 +36,16 @@ export const Chat = () => {
   const location = useLocation();
   const { profile, token } = useAuth();
   const { showToast } = useToast();
-  const { preferences, refreshWallet, updateBalance } = useCosmetics();
+  const {
+    preferences,
+    refreshWallet,
+    addPendingGiftHold,
+    releasePendingGiftHold,
+    applyConfirmedGiftResult,
+  } = useCosmeticsPrefs();
+  const effectsEnabledRef = useRef(Boolean(preferences.effects_enabled));
+  effectsEnabledRef.current = Boolean(preferences.effects_enabled);
+  const giftCallbacksRef = useRef(new Map());
   const navigate = useNavigate();
 
   // Isolated Gaming, Gifts & Rewards state (never triggers MessageList re-renders)
@@ -47,6 +56,7 @@ export const Chat = () => {
   const [isInvitingGame, setIsInvitingGame] = useState(false);
   const [isGiftDrawerOpen, setIsGiftDrawerOpen] = useState(false);
   const [isRewardsOpen, setIsRewardsOpen] = useState(false);
+  const [isLazyPrewarmed, setIsLazyPrewarmed] = useState(false);
   const obsoleteGameIdsRef = useRef(new Set());
 
   const [conversation, setConversation] = useState(() => {
@@ -146,6 +156,8 @@ export const Chat = () => {
   hasMoreRef.current = hasMore;
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
+
+  const forceRefreshWallet = useCallback(() => refreshWallet({ force: true }), [refreshWallet]);
 
   const scrollToBottom = useCallback((behavior = 'auto') => {
     const container = chatContainerRef.current;
@@ -551,7 +563,7 @@ export const Chat = () => {
     const unsubMsg = wsService.on('new_message', (data) => {
       const rawMsg = data.message;
       const incomingMsg =
-        preferences.effects_enabled && rawMsg?.metadata?.effect
+        effectsEnabledRef.current && rawMsg?.metadata?.effect
           ? { ...rawMsg, _playEffect: true }
           : rawMsg;
       if (String(incomingMsg.conversation_id) === String(activeConvIdRef.current)) {
@@ -681,7 +693,13 @@ export const Chat = () => {
         setMessages((prev) => {
           let changed = false;
           const updated = prev.map((m) => {
-            if (m.sender_profile_id === profileRef.current?.profile_id && m.status !== 'seen') {
+            const isServerConfirmed =
+              Boolean(m.id) &&
+              !String(m.id).startsWith('temp-') &&
+              m.status !== 'sending' &&
+              m.status !== 'failed' &&
+              m.status !== 'seen';
+            if (m.sender_profile_id === profileRef.current?.profile_id && isServerConfirmed) {
               changed = true;
               return { ...m, status: 'seen' };
             }
@@ -740,6 +758,20 @@ export const Chat = () => {
       }
     });
 
+    const unsubGiftOk = wsService.on('gift.confirmed', (data) => {
+      const entry = data?.idempotency_key ? giftCallbacksRef.current.get(data.idempotency_key) : null;
+      if (entry) {
+        entry.onConfirmed(data);
+      }
+    });
+
+    const unsubGiftErr = wsService.on('gift.error', (data) => {
+      const entry = data?.idempotency_key ? giftCallbacksRef.current.get(data.idempotency_key) : null;
+      if (entry) {
+        entry.onError(data?.message || 'Could not send gift.');
+      }
+    });
+
     return () => {
       isCurrent = false;
       audioPlayerManager.stopAll();
@@ -754,6 +786,8 @@ export const Chat = () => {
       unsubPresence();
       unsubEdit();
       unsubDelete();
+      unsubGiftOk();
+      unsubGiftErr();
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
       window.removeEventListener('online', handleOnlineRecovery);
       if (otherTypingTimeoutRef.current) clearTimeout(otherTypingTimeoutRef.current);
@@ -1196,6 +1230,137 @@ export const Chat = () => {
     }
   }, [scrollToBottom, showToast]);
 
+  const handleSendGift = useCallback((giftOrKey, existingIdempotencyKey = null) => {
+    const currentId = activeConvIdRef.current;
+    if (!currentId) return;
+
+    const giftKey = typeof giftOrKey === 'string' ? giftOrKey : giftOrKey?.key;
+    if (!giftKey) return;
+
+    const catalogGift = DEFAULT_CATALOGS.gifts.find((g) => g.key === giftKey);
+    const giftMeta = {
+      key: giftKey,
+      name: (typeof giftOrKey === 'object' && giftOrKey?.name) || catalogGift?.name || giftKey,
+      emoji: (typeof giftOrKey === 'object' && giftOrKey?.emoji) || catalogGift?.emoji || '🎁',
+      cost: (typeof giftOrKey === 'object' && giftOrKey?.cost) ?? catalogGift?.cost ?? 0,
+      animation: (typeof giftOrKey === 'object' && giftOrKey?.animation) || catalogGift?.animation || 'pulse',
+    };
+
+    const idempotencyKey =
+      existingIdempotencyKey ||
+      `gift-${currentId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const pendingGiftMsg = {
+      id: `temp-${idempotencyKey}`,
+      client_message_id: idempotencyKey,
+      conversation_id: Number(currentId),
+      sender_profile_id: profileRef.current?.profile_id,
+      sender_display_name: profileRef.current?.display_name,
+      content: `Sent a ${giftMeta.name} ${giftMeta.emoji}`,
+      message_type: 'gift',
+      metadata: {
+        gift_key: giftMeta.key,
+        gift_name: giftMeta.name,
+        gift_emoji: giftMeta.emoji,
+        coin_cost: giftMeta.cost,
+        animation: giftMeta.animation,
+      },
+      status: 'sending',
+      created_at: new Date().toISOString(),
+    };
+
+    // Immediately insert/update pending bubble (<50ms) and reserve hold locally
+    setMessages((prev) => {
+      const exists = prev.some((m) => m.client_message_id === idempotencyKey);
+      const updated = exists
+        ? prev.map((m) => (m.client_message_id === idempotencyKey ? { ...m, status: 'sending' } : m))
+        : [...prev, pendingGiftMsg];
+      cacheSet(`conv_msgs_${currentId}`, updated, 60);
+      return updated;
+    });
+    addPendingGiftHold(idempotencyKey, giftMeta.cost);
+    requestAnimationFrame(() => {
+      scrollToBottom('smooth');
+    });
+
+    let settled = false;
+    let wsTimeout = null;
+
+    const cleanupEntry = () => {
+      if (wsTimeout) clearTimeout(wsTimeout);
+      giftCallbacksRef.current.delete(idempotencyKey);
+    };
+
+    const handleConfirmed = (res) => {
+      if (settled) return;
+      settled = true;
+      cleanupEntry();
+      applyConfirmedGiftResult(idempotencyKey, res?.wallet, {
+        key: giftMeta.key,
+        cost: giftMeta.cost,
+        newlyUnlockedBadges: res?.newly_unlocked_badges,
+      });
+      if (res?.message && activeConvIdRef.current === currentId) {
+        setMessages((prev) => {
+          const merged = mergeMessages(prev, [res.message]);
+          cacheSet(`conv_msgs_${currentId}`, merged, 60);
+          return merged;
+        });
+      }
+      showToast('Gift sent!', 'success');
+    };
+
+    const handleFailed = (errMessage) => {
+      if (settled) return;
+      settled = true;
+      cleanupEntry();
+      releasePendingGiftHold(idempotencyKey);
+      if (activeConvIdRef.current === currentId) {
+        setMessages((prev) => {
+          const updated = prev.map((m) =>
+            m.client_message_id === idempotencyKey ? { ...m, status: 'failed' } : m
+          );
+          cacheSet(`conv_msgs_${currentId}`, updated, 60);
+          return updated;
+        });
+      }
+      showToast(errMessage || 'Could not send gift. Tap Retry.', 'error');
+    };
+
+    const sendViaHttp = async () => {
+      try {
+        const res = await gameService.sendGift(currentId, giftMeta.key, idempotencyKey);
+        handleConfirmed(res);
+      } catch (err) {
+        handleFailed(err?.message || 'Could not send gift.');
+      }
+    };
+
+    const canUseWs =
+      typeof navigator === 'undefined' || navigator.onLine
+        ? wsService.isConnected && wsService.supportsGiftActions
+        : false;
+
+    if (canUseWs) {
+      giftCallbacksRef.current.set(idempotencyKey, {
+        onConfirmed: handleConfirmed,
+        onError: handleFailed,
+      });
+      wsTimeout = setTimeout(() => {
+        if (!settled) {
+          handleFailed('Gift request timed out. Tap Retry.');
+        }
+      }, 9000);
+      const sent = wsService.sendGift(currentId, giftMeta.key, idempotencyKey);
+      if (!sent) {
+        cleanupEntry();
+        sendViaHttp();
+      }
+    } else {
+      sendViaHttp();
+    }
+  }, [addPendingGiftHold, releasePendingGiftHold, applyConfirmedGiftResult, scrollToBottom, showToast]);
+
   const handleRetry = useCallback(async (failedMsg) => {
     if (!failedMsg || !failedMsg.client_message_id) return;
     const currentId = activeConvIdRef.current;
@@ -1207,6 +1372,11 @@ export const Chat = () => {
       cacheSet(`conv_msgs_${currentId}`, updated, 60);
       return updated;
     });
+
+    if (failedMsg.message_type === 'gift') {
+      handleSendGift(failedMsg.metadata?.gift_key || failedMsg.metadata, failedMsg.client_message_id);
+      return;
+    }
 
     if (failedMsg.message_type === 'voice') {
       try {
@@ -1263,7 +1433,7 @@ export const Chat = () => {
         showToast('Retry failed. Please check your connection.', 'error');
       }
     }
-  }, [showToast]);
+  }, [showToast, handleSendGift]);
 
   const handleSendVoiceMessage = useCallback(async (audioBlob, durationSec) => {
     const currentId = activeConvIdRef.current;
@@ -1465,7 +1635,7 @@ export const Chat = () => {
       }
       if (data.reward) {
         setGameReward(data.reward);
-        refreshWallet();
+        refreshWallet({ force: true });
       }
     };
 
@@ -1473,6 +1643,7 @@ export const Chat = () => {
     const prefetchTimer = setTimeout(() => {
       prefetchGameUi();
       prefetchGiftDrawer();
+      setIsLazyPrewarmed(true);
     }, 350);
 
     const unsubs = [
@@ -1521,20 +1692,6 @@ export const Chat = () => {
     setIsGameMinimized(false);
   }, []);
 
-  const handleSendGift = useCallback(async (giftKey) => {
-    const idempotencyKey = `gift-${conversationId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const res = await gameService.sendGift(conversationId, giftKey, idempotencyKey);
-    if (res?.wallet) updateBalance(res.wallet);
-    if (res?.message) {
-      setMessages((prev) => {
-        const merged = mergeMessages(prev, [res.message]);
-        cacheSet(`conv_msgs_${conversationId}`, merged, 60);
-        return merged;
-      });
-      setTimeout(() => scrollToBottom('smooth'), 50);
-    }
-    showToast('Gift sent!', 'success');
-  }, [conversationId, updateBalance, scrollToBottom, showToast]);
   const handleScrollBottomClick = useCallback(() => {
     scrollToBottom('smooth');
     if (activeConvIdRef.current) {
@@ -1587,7 +1744,7 @@ export const Chat = () => {
             setIsMinimized={setIsGameMinimized}
             onClearSession={handleClearGameSession}
             onToast={showToast}
-            onRefreshWallet={refreshWallet}
+            onRefreshWallet={forceRefreshWallet}
           />
         </Suspense>
       )}
@@ -1630,8 +1787,11 @@ export const Chat = () => {
         bottomOffset={composerHeight + 12}
       />
 
-      {isGiftDrawerOpen && (
-        <div style={{ bottom: `${composerHeight}px` }} className="absolute left-0 right-0 z-30 pointer-events-auto">
+      {(isGiftDrawerOpen || isLazyPrewarmed) && (
+        <div
+          style={isGiftDrawerOpen ? { bottom: `${composerHeight}px` } : undefined}
+          className={isGiftDrawerOpen ? 'absolute left-0 right-0 z-30 pointer-events-auto' : 'hidden'}
+        >
           <Suspense fallback={null}>
             <GiftDrawer
               isOpen={isGiftDrawerOpen}
@@ -1777,7 +1937,7 @@ export const Chat = () => {
         />
       )}
 
-      {isRewardsOpen && (
+      {(isRewardsOpen || isLazyPrewarmed) && (
         <Suspense fallback={null}>
           <RewardsInventoryModal
             isOpen={isRewardsOpen}

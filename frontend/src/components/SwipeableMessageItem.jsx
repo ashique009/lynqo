@@ -336,13 +336,25 @@ export const SwipeableMessageItem = React.memo(({
               </div>
             </div>
           ) : message.message_type === 'gift' ? (
-            <div className="flex items-center gap-3 py-1 px-1">
+            <div className={`flex items-center gap-3 py-1 px-1 ${
+              message.status === 'sending'
+                ? 'opacity-75'
+                : message.status === 'failed'
+                ? 'opacity-90'
+                : 'lynqo-gift-pop'
+            }`}>
               <span className="text-3xl leading-none select-none" aria-hidden="true">
                 {message.metadata?.gift_emoji || '🎁'}
               </span>
               <div className="min-w-0">
-                <div className="text-xs uppercase tracking-wider text-amber-200 font-semibold">
-                  Virtual Gift
+                <div className="text-xs uppercase tracking-wider text-amber-200 font-semibold flex items-center gap-1.5">
+                  <span>Virtual Gift</span>
+                  {message.status === 'sending' && (
+                    <span className="text-[10px] normal-case tracking-normal text-white/70 font-normal">Sending...</span>
+                  )}
+                  {message.status === 'failed' && (
+                    <span className="text-[10px] normal-case tracking-normal text-rose-200 font-semibold">Failed</span>
+                  )}
                 </div>
                 <div className="text-sm font-bold text-white">
                   {message.metadata?.gift_name || message.content}

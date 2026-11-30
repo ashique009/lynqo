@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { X, Coins, Trophy, Palette, Sparkles, MessageCircle, Award, Gift, Check } from 'lucide-react';
-import { useCosmetics, BADGE_META } from '../../context/CosmeticsContext';
-import { gameService } from '../../services/gameService';
+import { X, Coins, Trophy, Palette, Sparkles, MessageCircle, Award, Gift } from 'lucide-react';
+import { useCosmetics, BADGE_META, DEFAULT_CATALOGS } from '../../context/CosmeticsContext';
 
 const TABS = [
   { key: 'themes', label: 'Themes', icon: Palette },
@@ -12,63 +11,78 @@ const TABS = [
 ];
 
 export default function RewardsInventoryModal({ isOpen, onClose, onToast }) {
-  const { wallet, preferences, unlocked, transactions, catalogs, refreshWallet, updateBalance, setPreferences } = useCosmetics();
+  const {
+    wallet,
+    effectiveBalance,
+    preferences,
+    unlocked,
+    transactions,
+    catalogs,
+    loaded,
+    refreshWallet,
+    equipCosmetic,
+    unlockCosmetic,
+    toggleEffects,
+  } = useCosmetics();
   const [activeTab, setActiveTab] = useState('themes');
-  const [busyKey, setBusyKey] = useState(null);
+  const [unlockingKey, setUnlockingKey] = useState(null);
 
   useEffect(() => {
     if (isOpen) {
+      // Stale-while-revalidate: renders immediately from cache and skips redundant refetches within 15s
       refreshWallet();
     }
   }, [isOpen, refreshWallet]);
 
   if (!isOpen) return null;
 
-  const handleUnlockAndEquip = async (category, itemKey, isUnlocked) => {
-    setBusyKey(`${category}:${itemKey}`);
+  const displayBalance = wallet ? effectiveBalance : 0;
+
+  const handleUnlockAndEquip = async (category, itemKey, isUnlocked, itemCost = 0) => {
+    if (isUnlocked) {
+      // Instant optimistic switching for already-unlocked cosmetics (< 50ms)
+      equipCosmetic(category, itemKey, {
+        onError: (msg) => onToast?.(msg, 'error'),
+      });
+      onToast?.('Equipped!', 'success');
+      return;
+    }
+
+    if (loaded && displayBalance < itemCost) {
+      onToast?.(`You need ${itemCost} coins (balance: ${displayBalance}).`, 'error');
+      return;
+    }
+
+    const key = `${category}:${itemKey}`;
+    setUnlockingKey(key);
     try {
-      if (!isUnlocked) {
-        const uRes = await gameService.unlockCosmetic(category, itemKey);
-        if (uRes?.wallet) updateBalance(uRes.wallet);
-        await refreshWallet();
-      }
-      const eRes = await gameService.equipCosmetic(category, itemKey);
-      if (eRes?.preferences) setPreferences(eRes.preferences);
-      onToast?.(isUnlocked ? 'Equipped!' : 'Unlocked & equipped!', 'success');
+      await unlockCosmetic(category, itemKey, { autoEquip: true });
+      onToast?.('Unlocked & equipped!', 'success');
     } catch (err) {
       onToast?.(err?.message || 'Action failed.', 'error');
     } finally {
-      setBusyKey(null);
+      setUnlockingKey((prev) => (prev === key ? null : prev));
     }
   };
 
-  const handleUnequip = async (category) => {
-    setBusyKey(`${category}:none`);
-    try {
-      const eRes = await gameService.equipCosmetic(category, '');
-      if (eRes?.preferences) setPreferences(eRes.preferences);
-    } catch (err) {
-      onToast?.(err?.message || 'Could not update preference.', 'error');
-    } finally {
-      setBusyKey(null);
-    }
+  const handleUnequip = (category) => {
+    equipCosmetic(category, '', {
+      onError: (msg) => onToast?.(msg, 'error'),
+    });
   };
 
-  const handleToggleEffects = async () => {
-    const next = !preferences.effects_enabled;
-    try {
-      await gameService.toggleEffects(next);
-      setPreferences({ ...preferences, effects_enabled: next });
-    } catch {
-      onToast?.('Could not toggle effects.', 'error');
-    }
+  const handleToggleEffects = () => {
+    toggleEffects({
+      onError: (msg) => onToast?.(msg, 'error'),
+    });
   };
 
-  const themes = catalogs?.themes || [];
-  const effects = catalogs?.effects || [];
-  const bubbles = catalogs?.bubbles || [];
-  const badges = catalogs?.badges || [];
-  const gifts = catalogs?.gifts || [];
+  const resolvedCatalogs = catalogs || DEFAULT_CATALOGS;
+  const themes = resolvedCatalogs.themes || DEFAULT_CATALOGS.themes;
+  const effects = resolvedCatalogs.effects || DEFAULT_CATALOGS.effects;
+  const bubbles = resolvedCatalogs.bubbles || DEFAULT_CATALOGS.bubbles;
+  const badges = resolvedCatalogs.badges || DEFAULT_CATALOGS.badges;
+  const gifts = resolvedCatalogs.gifts || DEFAULT_CATALOGS.gifts;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm" role="dialog" aria-label="LYNQO Rewards Inventory">
@@ -82,7 +96,7 @@ export default function RewardsInventoryModal({ isOpen, onClose, onToast }) {
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/25 text-amber-300 text-xs font-bold">
               <Coins className="w-3.5 h-3.5" />
-              {wallet?.balance ?? 0}
+              {displayBalance}
             </span>
             <button
               type="button"
@@ -157,13 +171,13 @@ export default function RewardsInventoryModal({ isOpen, onClose, onToast }) {
                     </div>
                     <button
                       type="button"
-                      disabled={busyKey === `theme:${item.key}` || isEquipped}
-                      onClick={() => handleUnlockAndEquip('theme', item.key, isUnlocked)}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer ${
+                      disabled={unlockingKey === `theme:${item.key}` || isEquipped}
+                      onClick={() => handleUnlockAndEquip('theme', item.key, isUnlocked, item.cost)}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform ${
                         isEquipped ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 hover:bg-white/20 text-white'
                       }`}
                     >
-                      {isEquipped ? 'Equipped' : isUnlocked ? 'Equip' : 'Unlock'}
+                      {isEquipped ? 'Equipped' : unlockingKey === `theme:${item.key}` ? 'Unlocking...' : isUnlocked ? 'Equip' : 'Unlock'}
                     </button>
                   </div>
                 );
@@ -200,13 +214,13 @@ export default function RewardsInventoryModal({ isOpen, onClose, onToast }) {
                       </div>
                       <button
                         type="button"
-                        disabled={busyKey === `effect:${item.key}`}
-                        onClick={() => isEquipped ? handleUnequip('effect') : handleUnlockAndEquip('effect', item.key, isUnlocked)}
-                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer ${
+                        disabled={unlockingKey === `effect:${item.key}`}
+                        onClick={() => isEquipped ? handleUnequip('effect') : handleUnlockAndEquip('effect', item.key, isUnlocked, item.cost)}
+                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform ${
                           isEquipped ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 hover:bg-white/20 text-white'
                         }`}
                       >
-                        {isEquipped ? 'Remove' : isUnlocked ? 'Equip' : 'Unlock'}
+                        {isEquipped ? 'Remove' : unlockingKey === `effect:${item.key}` ? 'Unlocking...' : isUnlocked ? 'Equip' : 'Unlock'}
                       </button>
                     </div>
                   );
@@ -231,13 +245,13 @@ export default function RewardsInventoryModal({ isOpen, onClose, onToast }) {
                     </div>
                     <button
                       type="button"
-                      disabled={busyKey === `bubble:${item.key}`}
-                      onClick={() => isEquipped ? handleUnequip('bubble') : handleUnlockAndEquip('bubble', item.key, isUnlocked)}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer ${
+                      disabled={unlockingKey === `bubble:${item.key}`}
+                      onClick={() => isEquipped ? handleUnequip('bubble') : handleUnlockAndEquip('bubble', item.key, isUnlocked, item.cost)}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform ${
                         isEquipped ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 hover:bg-white/20 text-white'
                       }`}
                     >
-                      {isEquipped ? 'Remove' : isUnlocked ? 'Equip' : 'Unlock'}
+                      {isEquipped ? 'Remove' : unlockingKey === `bubble:${item.key}` ? 'Unlocking...' : isUnlocked ? 'Equip' : 'Unlock'}
                     </button>
                   </div>
                 );

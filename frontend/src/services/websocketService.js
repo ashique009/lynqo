@@ -17,6 +17,14 @@ class WebSocketService {
     return this.serverCapabilities.has('game_actions');
   }
 
+  get supportsGiftActions() {
+    return this.serverCapabilities.has('gift_actions');
+  }
+
+  get supportsCosmeticActions() {
+    return this.serverCapabilities.has('cosmetic_actions');
+  }
+
   getWsUrl(token) {
     const encodedToken = encodeURIComponent(token || '');
 
@@ -116,7 +124,13 @@ class WebSocketService {
     this.ws.onclose = (event) => {
       this.isConnected = false;
       this.serverCapabilities.clear();
-      this.messageQueue = this.messageQueue.filter((item) => item?.type !== 'chat_message' && !String(item?.type || '').startsWith('game.'));
+      this.messageQueue = this.messageQueue.filter(
+        (item) =>
+          item?.type !== 'chat_message' &&
+          !String(item?.type || '').startsWith('game.') &&
+          item?.type !== 'gift.send' &&
+          item?.type !== 'cosmetic.equip'
+      );
       this.stopHeartbeat();
       this.emit('connection_status', { isConnected: false, code: event.code });
 
@@ -222,6 +236,24 @@ class WebSocketService {
     return this.send({
       type: 'mark_seen',
       conversation_id: convId,
+    });
+  }
+
+  sendGift(conversationId, giftKey, idempotencyKey) {
+    return this.send({
+      type: 'gift.send',
+      conversation_id: conversationId,
+      gift_key: giftKey,
+      idempotency_key: idempotencyKey,
+    });
+  }
+
+  equipCosmetic(category, itemKey, seq) {
+    return this.send({
+      type: 'cosmetic.equip',
+      category,
+      item_key: itemKey,
+      seq,
     });
   }
 

@@ -10,7 +10,7 @@ const cache = new Map();
 let currentScope = null;
 let hydratedScope = null;
 
-const PERSIST_PREFIXES = ['dashboard_conversations', 'dashboard_pending_count', 'conv_detail_', 'conv_msgs_'];
+const PERSIST_PREFIXES = ['dashboard_conversations', 'dashboard_pending_count', 'conv_detail_', 'conv_msgs_', 'cosmetics_'];
 const PERSISTED_IDB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // Keep offline fallback up to 7 days in IDB
 const pendingWrites = new Map();
 

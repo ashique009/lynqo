@@ -1,19 +1,8 @@
 import React, { useState } from 'react';
 import { Coins, X, Gift } from 'lucide-react';
-import { useCosmetics } from '../../context/CosmeticsContext';
+import { DEFAULT_CATALOGS, useCosmeticsWallet } from '../../context/CosmeticsContext';
 
-const FALLBACK_GIFTS = [
-  { key: 'rose', name: 'Rose', cost: 5, emoji: '🌹' },
-  { key: 'heart', name: 'Heart', cost: 10, emoji: '💖' },
-  { key: 'chocolate', name: 'Chocolate', cost: 15, emoji: '🍫' },
-  { key: 'teddy_bear', name: 'Teddy Bear', cost: 20, emoji: '🧸' },
-  { key: 'crown', name: 'Crown', cost: 30, emoji: '👑' },
-  { key: 'diamond', name: 'Diamond', cost: 50, emoji: '💎' },
-  { key: 'golden_heart', name: 'Golden Heart', cost: 75, emoji: '💛' },
-  { key: 'galaxy_gift', name: 'Galaxy Gift', cost: 100, emoji: '🌌' },
-];
-
-export default function GiftDrawer({
+function GiftDrawer({
   isOpen,
   onClose,
   gifts,
@@ -21,31 +10,24 @@ export default function GiftDrawer({
   onSendGift,
   onOpenGames,
 }) {
-  const { wallet, catalogs } = useCosmetics();
+  const { effectiveBalance, wallet, catalogs, loaded } = useCosmeticsWallet();
   const resolvedGifts = gifts || catalogs?.gifts;
-  const resolvedBalance = balance ?? wallet?.balance ?? 0;
-  const [sendingKey, setSendingKey] = useState(null);
+  const resolvedBalance = balance ?? (wallet ? effectiveBalance : 0);
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!isOpen) return null;
 
-  const catalog = resolvedGifts && resolvedGifts.length > 0 ? resolvedGifts : FALLBACK_GIFTS;
+  const catalog = resolvedGifts && resolvedGifts.length > 0 ? resolvedGifts : DEFAULT_CATALOGS.gifts;
+  const canCheckBalance = balance !== undefined || loaded || wallet !== null;
 
-  const handlePick = async (gift) => {
-    if (resolvedBalance < gift.cost) {
+  const handlePick = (gift) => {
+    if (canCheckBalance && resolvedBalance < gift.cost) {
       setErrorMsg(`You need ${gift.cost} coins for ${gift.name}. Play games with your partner to earn more!`);
       return;
     }
     setErrorMsg('');
-    setSendingKey(gift.key);
-    try {
-      await onSendGift(gift.key);
-      onClose();
-    } catch (err) {
-      setErrorMsg(err?.message || 'Could not send gift.');
-    } finally {
-      setSendingKey(null);
-    }
+    onClose();
+    onSendGift?.(gift);
   };
 
   return (
@@ -93,15 +75,13 @@ export default function GiftDrawer({
 
       <div className="grid grid-cols-4 gap-2">
         {catalog.map((g) => {
-          const affordable = resolvedBalance >= g.cost;
-          const isSending = sendingKey === g.key;
+          const affordable = !canCheckBalance || resolvedBalance >= g.cost;
           return (
             <button
               key={g.key}
               type="button"
-              disabled={isSending}
               onClick={() => handlePick(g)}
-              className={`p-2 rounded-2xl border flex flex-col items-center gap-1 transition-all cursor-pointer min-h-[68px] ${
+              className={`p-2 rounded-2xl border flex flex-col items-center gap-1 transition-transform duration-100 cursor-pointer min-h-[68px] ${
                 affordable
                   ? 'bg-white/[0.07] hover:bg-white/15 active:scale-95 border-white/15'
                   : 'bg-white/[0.03] border-white/10 opacity-60'
@@ -120,3 +100,5 @@ export default function GiftDrawer({
     </div>
   );
 }
+
+export default React.memo(GiftDrawer);

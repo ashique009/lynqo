@@ -55,10 +55,14 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         self._profile_id = None
         self._disconnected = False
         self._bg_tasks = set()
+        self._cosmetic_seq = {}
+        self._cosmetic_lock = asyncio.Lock()
         self._chat_queue = asyncio.Queue(maxsize=MAX_CHAT_QUEUE)
         self._chat_worker_task = None
         self._game_queue = asyncio.Queue(maxsize=MAX_GAME_QUEUE)
         self._game_worker_task = None
+        self._gift_queue = asyncio.Queue(maxsize=MAX_GAME_QUEUE)
+        self._gift_worker_task = None
         self.user = await self.authenticate_connection()
         if not self.user:
             await self.close(code=4001)
@@ -110,7 +114,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 self._chat_queue.task_done()
 
     async def _game_worker(self):
-        """Process game.* frames strictly FIFO without blocking chat messages or pings."""
+        """Process game.* frames strictly FIFO without blocking chat messages, gifts, or pings."""
         while True:
             item = await self._game_queue.get()
             try:
@@ -121,6 +125,19 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 pass
             finally:
                 self._game_queue.task_done()
+
+    async def _gift_worker(self):
+        """Process gift.send frames FIFO without delaying messaging or gameplay."""
+        while True:
+            item = await self._gift_queue.get()
+            try:
+                if item is None:
+                    return
+                await self.handle_gift_send(item)
+            except Exception:
+                pass
+            finally:
+                self._gift_queue.task_done()
 
     def _enqueue_chat(self, data):
         if self._chat_worker_task is None or self._chat_worker_task.done():
@@ -144,9 +161,29 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 essential=True,
             )
 
+    def _enqueue_gift(self, data):
+        if self._gift_worker_task is None or self._gift_worker_task.done():
+            self._gift_worker_task = self._spawn_bg_task(self._gift_worker(), essential=True)
+        try:
+            self._gift_queue.put_nowait(data)
+        except asyncio.QueueFull:
+            self._spawn_bg_task(
+                self._safe_send_json({
+                    'type': 'gift.error',
+                    'idempotency_key': str(data.get('idempotency_key') or ''),
+                    'message': 'Too many pending gifts. Please wait a moment.',
+                    'status': 429,
+                }),
+                essential=True,
+            )
+
     async def disconnect(self, close_code):
         self._disconnected = True
-        for q in (getattr(self, '_chat_queue', None), getattr(self, '_game_queue', None)):
+        for q in (
+            getattr(self, '_chat_queue', None),
+            getattr(self, '_game_queue', None),
+            getattr(self, '_gift_queue', None),
+        ):
             if q is not None:
                 while not q.empty():
                     try:
@@ -204,7 +241,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 await self._safe_send_json({
                     'type': 'joined_conversation',
                     'conversation_id': conv_id,
-                    'capabilities': ['game_actions'],
+                    'capabilities': ['game_actions', 'gift_actions', 'cosmetic_actions'],
                 })
 
         elif msg_type == 'leave_conversation':
@@ -229,6 +266,16 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
         elif msg_type in ('game.move', 'game.rematch', 'game.abandon'):
             self._enqueue_game(content)
+
+        elif msg_type == 'gift.send':
+            self._enqueue_gift(content)
+
+        elif msg_type == 'cosmetic.equip':
+            cat = content.get('category')
+            seq = content.get('seq')
+            if cat and seq is not None:
+                self._cosmetic_seq[cat] = seq
+            self._spawn_bg_task(self.handle_cosmetic_equip(content))
 
     async def handle_game_action(self, content):
         from games.models import GameSession
@@ -275,6 +322,116 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             await self._safe_send_json({'type': 'game.error', 'session_id': str(session_id), 'message': exc.message})
         except Exception:
             await self._safe_send_json({'type': 'game.error', 'session_id': str(session_id), 'message': 'Game action failed.'})
+
+    async def handle_gift_send(self, content):
+        import uuid
+        from games.config import GAMES_ENABLED
+        from games.rewards import send_virtual_gift_by_conv_id
+        from games.serializers import RewardWalletSerializer
+
+        conv_id = content.get('conversation_id')
+        gift_key = content.get('gift_key')
+        idempotency_key = str(content.get('idempotency_key') or uuid.uuid4())
+
+        if not GAMES_ENABLED:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': 'Gifts are temporarily disabled.', 'status': 503})
+            return
+        if not conv_id or not gift_key:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': 'conversation_id and gift_key are required.', 'status': 400})
+            return
+
+        authorized, other_user_id = await self.get_conv_auth(conv_id)
+        if not authorized or not other_user_id:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': 'Unauthorized.', 'status': 403})
+            return
+
+        def _exec_gift():
+            record, msg, wallet, created, badge_unlocked = send_virtual_gift_by_conv_id(
+                self.user, conv_id, other_user_id, gift_key, idempotency_key
+            )
+            return self._format_message(msg), RewardWalletSerializer(wallet).data, created, badge_unlocked
+
+        try:
+            msg_data, wallet_data, created, badge_unlocked = await database_sync_to_async(_exec_gift)()
+        except ValueError as exc:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': str(exc), 'status': 400})
+            return
+        except PermissionError as exc:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': str(exc), 'status': 402})
+            return
+        except Exception:
+            await self._safe_send_json({'type': 'gift.error', 'idempotency_key': idempotency_key, 'message': 'Could not send gift.', 'status': 500})
+            return
+
+        sends = [
+            self._safe_send_json({
+                'type': 'gift.confirmed',
+                'idempotency_key': idempotency_key,
+                'created': created,
+                'message': msg_data,
+                'wallet': wallet_data,
+                'newly_unlocked_badges': ['gift_master'] if badge_unlocked else [],
+            })
+        ]
+        if created:
+            sends.extend([
+                self.channel_layer.group_send(
+                    f"conv_{conv_id}",
+                    {'type': 'broadcast_new_message', 'message': msg_data, 'sender_channel': self.channel_name},
+                ),
+                self.channel_layer.group_send(
+                    f"user_{other_user_id}",
+                    {'type': 'broadcast_new_message', 'message': msg_data, 'sender_channel': self.channel_name},
+                ),
+                self.channel_layer.group_send(
+                    f"user_{self.user.id}",
+                    {'type': 'broadcast_new_message', 'message': msg_data, 'sender_channel': self.channel_name},
+                ),
+                self.channel_layer.group_send(
+                    f"user_{other_user_id}",
+                    {'type': 'broadcast_conversation_update', 'conversation_id': conv_id, 'message': msg_data},
+                ),
+                self.channel_layer.group_send(
+                    f"user_{self.user.id}",
+                    {'type': 'broadcast_conversation_update', 'conversation_id': conv_id, 'message': msg_data},
+                ),
+            ])
+        await asyncio.gather(*sends)
+
+    async def handle_cosmetic_equip(self, content):
+        from games.rewards import equip_cosmetic_item_dict
+
+        category = content.get('category')
+        item_key = content.get('item_key', '')
+        seq = content.get('seq')
+        lock = getattr(self, '_cosmetic_lock', None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._cosmetic_lock = lock
+        async with lock:
+            if category and seq is not None and self._cosmetic_seq.get(category) != seq:
+                return
+            try:
+                prefs_dict = await database_sync_to_async(equip_cosmetic_item_dict)(self.user.id, category, item_key)
+            except ValueError as exc:
+                await self._safe_send_json({'type': 'cosmetic.error', 'category': category, 'item_key': item_key, 'seq': seq, 'message': str(exc)})
+                return
+            except PermissionError as exc:
+                await self._safe_send_json({'type': 'cosmetic.error', 'category': category, 'item_key': item_key, 'seq': seq, 'message': str(exc)})
+                return
+            except Exception:
+                await self._safe_send_json({'type': 'cosmetic.error', 'category': category, 'item_key': item_key, 'seq': seq, 'message': 'Could not update cosmetic.'})
+                return
+
+            if category and seq is not None and self._cosmetic_seq.get(category) != seq:
+                return
+            await self._safe_send_json({
+                'type': 'cosmetic.equipped',
+                'category': category,
+                'item_key': item_key,
+                'seq': seq,
+                'preferences': prefs_dict,
+            })
 
     async def handle_chat_message(self, data):
         conv_id = data.get('conversation_id')

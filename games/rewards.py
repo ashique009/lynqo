@@ -3,7 +3,7 @@ from django.db import transaction, IntegrityError
 from django.db.models import Q
 from django.utils import timezone
 from django.core.cache import cache
-from accounts.models import Message
+from accounts.models import Conversation, Message
 from .models import (
     GameSession,
     RewardWallet,
@@ -21,13 +21,118 @@ from .config import (
 )
 
 
+def _unlocked_cache_key(user_id):
+    return f"cosmetics_unlocked:{user_id}"
+
+
+def _prefs_cache_key(user_id):
+    return f"cosmetics_prefs:{user_id}"
+
+
+def _delete_unlocked_cache(user_id):
+    try:
+        cache.delete(_unlocked_cache_key(user_id))
+    except Exception:
+        pass
+
+
+def invalidate_unlocked_cache(user_id):
+    try:
+        if transaction.get_connection().in_atomic_block:
+            transaction.on_commit(lambda uid=user_id: _delete_unlocked_cache(uid))
+            return
+    except Exception:
+        pass
+    _delete_unlocked_cache(user_id)
+
+
+def get_unlocked_by_cat(user_id):
+    key = _unlocked_cache_key(user_id)
+    try:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    except Exception:
+        pass
+    unlocked_by_cat = {'theme': ['original'], 'effect': [], 'bubble': [], 'badge': []}
+    for cat, item_key in CosmeticUnlock.objects.filter(user_id=user_id).values_list('category', 'item_key'):
+        if cat in unlocked_by_cat and item_key not in unlocked_by_cat[cat]:
+            unlocked_by_cat[cat].append(item_key)
+    try:
+        cache.set(key, unlocked_by_cat, 3600)
+    except Exception:
+        pass
+    return unlocked_by_cat
+
+
+def _prefs_to_dict(prefs):
+    return {
+        'equipped_theme': prefs.equipped_theme,
+        'equipped_effect': prefs.equipped_effect,
+        'equipped_bubble': prefs.equipped_bubble,
+        'equipped_badge': prefs.equipped_badge,
+        'effects_enabled': prefs.effects_enabled,
+    }
+
+
+def _write_prefs_caches(user_id, prefs_dict):
+    meta = {}
+    if prefs_dict.get('equipped_effect'):
+        meta['effect'] = prefs_dict['equipped_effect']
+    if prefs_dict.get('equipped_bubble'):
+        meta['bubble'] = prefs_dict['equipped_bubble']
+    try:
+        cache.set(_prefs_cache_key(user_id), prefs_dict, 3600)
+        cache.set(f"user_badge:{user_id}", prefs_dict.get('equipped_badge', ''), 3600)
+        cache.set(f"user_cosmetic_meta:{user_id}", meta, 3600)
+    except Exception:
+        pass
+
+
+def _sync_prefs_caches(user_id, prefs_dict):
+    snapshot = dict(prefs_dict)
+    try:
+        if transaction.get_connection().in_atomic_block:
+            transaction.on_commit(lambda uid=user_id, data=snapshot: _write_prefs_caches(uid, data))
+            return
+    except Exception:
+        pass
+    _write_prefs_caches(user_id, snapshot)
+
+
+def get_prefs_dict(user_id):
+    key = _prefs_cache_key(user_id)
+    try:
+        cached = cache.get(key)
+        if cached is not None:
+            return dict(cached)
+    except Exception:
+        pass
+    prefs = get_or_create_prefs(user_id)
+    data = _prefs_to_dict(prefs)
+    _sync_prefs_caches(user_id, data)
+    return data
+
+
+def _lock_or_create_wallet(user_id):
+    wallet = RewardWallet.objects.select_for_update().filter(user_id=user_id).first()
+    if wallet is None:
+        RewardWallet.objects.get_or_create(user_id=user_id)
+        wallet = RewardWallet.objects.select_for_update().get(user_id=user_id)
+    return wallet
+
+
 def get_or_create_wallet(user_id):
-    wallet, _ = RewardWallet.objects.get_or_create(user_id=user_id)
+    wallet = RewardWallet.objects.filter(user_id=user_id).first()
+    if wallet is None:
+        wallet, _ = RewardWallet.objects.get_or_create(user_id=user_id)
     return wallet
 
 
 def get_or_create_prefs(user_id):
-    prefs, _ = UserCosmeticPreference.objects.get_or_create(user_id=user_id)
+    prefs = UserCosmeticPreference.objects.filter(user_id=user_id).first()
+    if prefs is None:
+        prefs, _ = UserCosmeticPreference.objects.get_or_create(user_id=user_id)
     return prefs
 
 
@@ -38,6 +143,7 @@ def _grant_badge_if_missing(user_id, badge_key, newly_unlocked):
         item_key=badge_key,
     )
     if created:
+        invalidate_unlocked_cache(user_id)
         newly_unlocked.append({'category': 'badge', 'key': badge_key})
 
 
@@ -238,7 +344,7 @@ def award_game_rewards(session_id):
         return results
 
 
-def unlock_cosmetic_item(user, category, item_key):
+def unlock_cosmetic_with_details(user, category, item_key, auto_equip=False):
     catalog = COSMETIC_CATALOGS.get(category)
     if not catalog or item_key not in catalog:
         raise ValueError("Invalid cosmetic item.")
@@ -247,37 +353,61 @@ def unlock_cosmetic_item(user, category, item_key):
     item = catalog[item_key]
     cost = item['cost']
 
+    tx = None
     with transaction.atomic():
-        RewardWallet.objects.get_or_create(user_id=user.id)
-        wallet = RewardWallet.objects.select_for_update().get(user_id=user.id)
+        wallet = _lock_or_create_wallet(user.id)
 
-        if CosmeticUnlock.objects.filter(user_id=user.id, category=category, item_key=item_key).exists() or cost == 0:
-            CosmeticUnlock.objects.get_or_create(user_id=user.id, category=category, item_key=item_key)
-            return wallet, False
+        already_unlocked = CosmeticUnlock.objects.filter(
+            user_id=user.id, category=category, item_key=item_key
+        ).exists()
+        if already_unlocked or cost == 0:
+            if not already_unlocked:
+                CosmeticUnlock.objects.get_or_create(user_id=user.id, category=category, item_key=item_key)
+                invalidate_unlocked_cache(user.id)
+            newly_unlocked = False
+        else:
+            if wallet.balance < cost:
+                raise PermissionError(f"Insufficient coins. You need {cost} coins (balance: {wallet.balance}).")
 
-        if wallet.balance < cost:
-            raise PermissionError(f"Insufficient coins. You need {cost} coins (balance: {wallet.balance}).")
+            wallet.balance -= cost
+            wallet.total_spent += cost
+            wallet.save(update_fields=['balance', 'total_spent', 'updated_at'])
 
-        wallet.balance -= cost
-        wallet.total_spent += cost
-        wallet.save(update_fields=['balance', 'total_spent', 'updated_at'])
+            tx = RewardTransaction.objects.create(
+                wallet=wallet,
+                tx_type=RewardTransaction.TX_SPEND,
+                reason='cosmetic_unlock',
+                amount=cost,
+                balance_after=wallet.balance,
+                idempotency_key=f"unlock:{user.id}:{category}:{item_key}",
+                reference_id=item_key,
+                metadata={'category': category, 'name': item['name']},
+            )
+            CosmeticUnlock.objects.create(user_id=user.id, category=category, item_key=item_key)
+            invalidate_unlocked_cache(user.id)
+            newly_unlocked = True
 
-        RewardTransaction.objects.create(
-            wallet=wallet,
-            tx_type=RewardTransaction.TX_SPEND,
-            reason='cosmetic_unlock',
-            amount=cost,
-            balance_after=wallet.balance,
-            idempotency_key=f"unlock:{user.id}:{category}:{item_key}",
-            reference_id=item_key,
-            metadata={'category': category, 'name': item['name']},
-        )
-        CosmeticUnlock.objects.create(user_id=user.id, category=category, item_key=item_key)
-        return wallet, True
+    prefs_dict = None
+    if auto_equip:
+        prefs_dict = equip_cosmetic_item_dict(user.id, category, item_key, skip_unlock_check=True)
+    return wallet, newly_unlocked, tx, prefs_dict
 
 
-def equip_cosmetic_item(user, category, item_key):
-    if category not in ('theme', 'effect', 'bubble', 'badge'):
+def unlock_cosmetic_item(user, category, item_key):
+    wallet, newly_unlocked, _, _ = unlock_cosmetic_with_details(user, category, item_key, auto_equip=False)
+    return wallet, newly_unlocked
+
+
+_CATEGORY_FIELD_MAP = {
+    'theme': ('equipped_theme', 'original'),
+    'effect': ('equipped_effect', ''),
+    'bubble': ('equipped_bubble', ''),
+    'badge': ('equipped_badge', ''),
+}
+
+
+def equip_cosmetic_item_dict(user_id, category, item_key, *, skip_unlock_check=False):
+    if category not in _CATEGORY_FIELD_MAP:
         raise ValueError("Invalid cosmetic category.")
 
     if item_key:
@@ -285,49 +415,52 @@ def equip_cosmetic_item(user, category, item_key):
         if item_key not in catalog:
             raise ValueError("Unknown cosmetic item.")
         is_free_default = (category == 'theme' and item_key == 'original')
-        if not is_free_default:
-            if not CosmeticUnlock.objects.filter(user_id=user.id, category=category, item_key=item_key).exists():
-                raise PermissionError("You have not unlocked this item yet.")
+        if not is_free_default and not skip_unlock_check:
+            unlocked = get_unlocked_by_cat(user_id)
+            if item_key not in unlocked.get(category, []):
+                # Double-check DB once in case cache was stale across processes
+                if not CosmeticUnlock.objects.filter(user_id=user_id, category=category, item_key=item_key).exists():
+                    raise PermissionError("You have not unlocked this item yet.")
+                invalidate_unlocked_cache(user_id)
 
-    prefs = get_or_create_prefs(user.id)
-    if category == 'theme':
-        prefs.equipped_theme = item_key or 'original'
-        prefs.save(update_fields=['equipped_theme', 'updated_at'])
-    elif category == 'effect':
-        prefs.equipped_effect = item_key or ''
-        prefs.save(update_fields=['equipped_effect', 'updated_at'])
-    elif category == 'bubble':
-        prefs.equipped_bubble = item_key or ''
-        prefs.save(update_fields=['equipped_bubble', 'updated_at'])
-    elif category == 'badge':
-        prefs.equipped_badge = item_key or ''
-        prefs.save(update_fields=['equipped_badge', 'updated_at'])
-        cache.set(f"user_badge:{user.id}", prefs.equipped_badge, 3600)
-
-    meta = {}
-    if prefs.equipped_effect:
-        meta['effect'] = prefs.equipped_effect
-    if prefs.equipped_bubble:
-        meta['bubble'] = prefs.equipped_bubble
-    cache.set(f"user_cosmetic_meta:{user.id}", meta, 3600)
-    return prefs
+    field, default_val = _CATEGORY_FIELD_MAP[category]
+    val = item_key or default_val
+    now = timezone.now()
+    updated = UserCosmeticPreference.objects.filter(user_id=user_id).update(**{
+        field: val,
+        'updated_at': now,
+    })
+    if updated == 0:
+        prefs = get_or_create_prefs(user_id)
+        setattr(prefs, field, val)
+        prefs.save(update_fields=[field, 'updated_at'])
+        prefs_dict = _prefs_to_dict(prefs)
+    else:
+        prefs_dict = get_prefs_dict(user_id)
+        prefs_dict[field] = val
+    _sync_prefs_caches(user_id, prefs_dict)
+    return prefs_dict
 
 
-def send_virtual_gift(sender, conversation, gift_key, idempotency_key):
+def equip_cosmetic_item(user, category, item_key):
+    prefs_dict = equip_cosmetic_item_dict(user.id, category, item_key)
+    return UserCosmeticPreference(user_id=user.id, **prefs_dict)
+
+
+def send_virtual_gift_by_conv_id(sender, conversation_id, recipient_id, gift_key, idempotency_key):
     gift = GIFT_MAP.get(gift_key)
     if not gift or not gift.get('available', True):
         raise ValueError("Invalid or unavailable gift.")
     cost = gift['cost']
-    recipient = conversation.get_other_participant(sender)
 
+    badge_unlocked = False
     with transaction.atomic():
         existing = GiftRecord.objects.filter(idempotency_key=idempotency_key).select_related('message').first()
         if existing:
             wallet = get_or_create_wallet(sender.id)
-            return existing, existing.message, wallet, False
+            return existing, existing.message, wallet, False, False
 
-        RewardWallet.objects.get_or_create(user_id=sender.id)
-        wallet = RewardWallet.objects.select_for_update().get(user_id=sender.id)
+        wallet = _lock_or_create_wallet(sender.id)
         if wallet.balance < cost:
             raise PermissionError(
                 f"You need {cost} coins to send {gift['name']}. Play games to earn more coins!"
@@ -346,11 +479,11 @@ def send_virtual_gift(sender, conversation, gift_key, idempotency_key):
             balance_after=wallet.balance,
             idempotency_key=f"gift:{idempotency_key}",
             reference_id=gift_key,
-            metadata={'gift_name': gift['name'], 'recipient_id': recipient.id, 'conversation_id': conversation.id},
+            metadata={'gift_name': gift['name'], 'recipient_id': recipient_id, 'conversation_id': conversation_id},
         )
 
         msg = Message.objects.create(
-            conversation=conversation,
+            conversation_id=conversation_id,
             sender=sender,
             content=f"Sent a {gift['name']} {gift['emoji']}",
             message_type='gift',
@@ -364,23 +497,40 @@ def send_virtual_gift(sender, conversation, gift_key, idempotency_key):
             },
             status='sent',
         )
-        conversation.save(update_fields=['updated_at'])
+        Conversation.objects.filter(id=conversation_id).update(updated_at=msg.created_at)
 
         record = GiftRecord.objects.create(
             sender=sender,
-            recipient=recipient,
-            conversation=conversation,
+            recipient_id=recipient_id,
+            conversation_id=conversation_id,
             message=msg,
             gift_key=gift_key,
             coin_cost=cost,
             idempotency_key=idempotency_key,
         )
 
-        if wallet.gifts_sent_count >= 5:
-            CosmeticUnlock.objects.get_or_create(
+        if wallet.gifts_sent_count == 5 or (
+            wallet.gifts_sent_count > 5 and 'gift_master' not in get_unlocked_by_cat(sender.id).get('badge', [])
+        ):
+            _, badge_created = CosmeticUnlock.objects.get_or_create(
                 user_id=sender.id,
                 category='badge',
                 item_key='gift_master',
             )
+            if badge_created:
+                invalidate_unlocked_cache(sender.id)
+                badge_unlocked = True
 
-        return record, msg, wallet, True
+        return record, msg, wallet, True, badge_unlocked
+
+
+def send_virtual_gift(sender, conversation, gift_key, idempotency_key):
+    recipient_id = (
+        conversation.participant_2_id
+        if conversation.participant_1_id == sender.id
+        else conversation.participant_1_id
+    )
+    record, msg, wallet, created, _ = send_virtual_gift_by_conv_id(
+        sender, conversation.id, recipient_id, gift_key, idempotency_key
+    )
+    return record, msg, wallet, created

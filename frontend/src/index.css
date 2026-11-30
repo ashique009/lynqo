@@ -660,10 +660,20 @@ html.lynqo-low-end.dark .liquid-glass-circle {
   animation: lynqoTrophyPop 0.5s cubic-bezier(0.32, 0.72, 0, 1) forwards;
 }
 
+@keyframes lynqoGiftPop {
+  0% { opacity: 0.72; transform: scale(0.96) translate3d(0, 4px, 0); }
+  100% { opacity: 1; transform: scale(1) translate3d(0, 0, 0); }
+}
+
+.lynqo-gift-pop {
+  animation: lynqoGiftPop 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .msg-effect-badge,
   .msg-effect-golden_glow,
-  .lynqo-trophy-pop {
+  .lynqo-trophy-pop,
+  .lynqo-gift-pop {
     animation: none !important;
   }
 }

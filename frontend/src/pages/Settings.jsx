@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { useCosmetics } from '../context/CosmeticsContext';
+import { useCosmeticsWallet } from '../context/CosmeticsContext';
 import { prefetchGameUi } from '../utils/prefetch';
 
 const RewardsInventoryModal = lazy(() => import('../components/games/RewardsInventoryModal'));
@@ -14,7 +14,12 @@ const RewardsInventoryModal = lazy(() => import('../components/games/RewardsInve
 export const Settings = () => {
   const { profile, updateProfile, regenerateRecoveryCode, logout, logoutAll } = useAuth();
   const { showToast } = useToast();
-  const { wallet } = useCosmetics();
+  const { wallet, effectiveBalance } = useCosmeticsWallet();
+
+  React.useEffect(() => {
+    const id = setTimeout(() => prefetchGameUi(), 300);
+    return () => clearTimeout(id);
+  }, []);
   const [isRewardsOpen, setIsRewardsOpen] = useState(false);
   const navigate = useNavigate();
 
@@ -326,7 +331,7 @@ export const Settings = () => {
             LYNQO Rewards & Cosmetics
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Balance: <strong className="text-amber-300">{wallet?.balance ?? 0} coins</strong> — unlock themes, message effects, chat bubbles & badges.
+            Balance: <strong className="text-amber-300">{wallet ? effectiveBalance : 0} coins</strong> — unlock themes, message effects, chat bubbles & badges.
           </p>
         </div>
         <button

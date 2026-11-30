@@ -483,3 +483,102 @@ class GamesAndRewardsTestCase(TransactionTestCase):
         self.assertIn('db_location', staff_data)
         self.assertIn('redis_location', staff_data)
         self.assertIn('channel_layer', staff_data)
+
+    @override_settings(CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
+    def test_ws_gift_send_and_cosmetic_equip_and_unlock_auto_equip(self):
+        # Unlock with auto_equip=True returns wallet, unlocked, transaction, and preferences in 1 request
+        RewardWallet.objects.create(user=self.user_a, balance=100)
+        unlock_res = self.client_a.post('/api/games/rewards/cosmetics/unlock/', {
+            'category': 'theme',
+            'item_key': 'midnight_blue',
+            'auto_equip': True,
+        }, format='json')
+        self.assertEqual(unlock_res.status_code, 200)
+        self.assertEqual(unlock_res.data['wallet']['balance'], 80)
+        self.assertIn('midnight_blue', unlock_res.data['unlocked']['theme'])
+        self.assertEqual(unlock_res.data['preferences']['equipped_theme'], 'midnight_blue')
+        self.assertEqual(unlock_res.data['transaction']['reason'], 'cosmetic_unlock')
+
+        async def run_ws_gift_and_cosmetic():
+            comm_a = WebsocketCommunicator(application, f"/ws/chat/?token={self.sess_a.token}")
+            comm_b = WebsocketCommunicator(application, f"/ws/chat/?token={self.sess_b.token}")
+            ok_a, _ = await comm_a.connect()
+            ok_b, _ = await comm_b.connect()
+            self.assertTrue(ok_a and ok_b)
+
+            # Drain initial presence updates
+            for c in (comm_a, comm_b):
+                while not await c.receive_nothing(timeout=0.1):
+                    await c.receive_json_from()
+
+            await comm_a.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
+            await comm_b.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
+            joined_a = await comm_a.receive_json_from(timeout=3)
+            self.assertIn('gift_actions', joined_a.get('capabilities', []))
+            self.assertIn('cosmetic_actions', joined_a.get('capabilities', []))
+            await comm_b.receive_json_from(timeout=3)
+
+            # 1. Rapid cosmetic equip over WS (unlocked theme + locked theme error)
+            await comm_a.send_json_to({'type': 'cosmetic.equip', 'category': 'theme', 'item_key': 'original', 'seq': 1})
+            eq_ok = await comm_a.receive_json_from(timeout=3)
+            self.assertEqual(eq_ok.get('type'), 'cosmetic.equipped')
+            self.assertEqual(eq_ok['preferences']['equipped_theme'], 'original')
+
+            await comm_a.send_json_to({'type': 'cosmetic.equip', 'category': 'theme', 'item_key': 'aurora', 'seq': 2})
+            eq_err = await comm_a.receive_json_from(timeout=3)
+            self.assertEqual(eq_err.get('type'), 'cosmetic.error')
+            self.assertEqual(eq_err.get('seq'), 2)
+
+            # 2. Gift send over WS + idempotent duplicate retry + insufficient balance rejection
+            await comm_a.send_json_to({
+                'type': 'gift.send',
+                'conversation_id': self.conv.id,
+                'gift_key': 'rose',
+                'idempotency_key': 'ws-gift-idem-1',
+            })
+            seen_a = []
+            for _ in range(3):
+                if await comm_a.receive_nothing(timeout=0.4):
+                    break
+                seen_a.append(await comm_a.receive_json_from())
+            confirmed = next((m for m in seen_a if m.get('type') == 'gift.confirmed'), None)
+            self.assertIsNotNone(confirmed)
+            self.assertTrue(confirmed['created'])
+            self.assertEqual(confirmed['wallet']['balance'], 75)
+
+            seen_b = []
+            for _ in range(2):
+                if await comm_b.receive_nothing(timeout=0.4):
+                    break
+                seen_b.append(await comm_b.receive_json_from())
+            self.assertTrue(any(m.get('type') == 'new_message' and m['message']['message_type'] == 'gift' for m in seen_b))
+
+            # Duplicate idempotency key does NOT deduct coins twice
+            await comm_a.send_json_to({
+                'type': 'gift.send',
+                'conversation_id': self.conv.id,
+                'gift_key': 'rose',
+                'idempotency_key': 'ws-gift-idem-1',
+            })
+            dup_ev = await comm_a.receive_json_from(timeout=3)
+            self.assertEqual(dup_ev.get('type'), 'gift.confirmed')
+            self.assertFalse(dup_ev['created'])
+            self.assertEqual(dup_ev['wallet']['balance'], 75)
+
+            # Insufficient balance emits gift.error without deducting
+            await comm_a.send_json_to({
+                'type': 'gift.send',
+                'conversation_id': self.conv.id,
+                'gift_key': 'galaxy_gift',
+                'idempotency_key': 'ws-gift-insuff-1',
+            })
+            insuff_ev = await comm_a.receive_json_from(timeout=3)
+            self.assertEqual(insuff_ev.get('type'), 'gift.error')
+            self.assertEqual(insuff_ev.get('status'), 402)
+
+            await comm_a.disconnect()
+            await comm_b.disconnect()
+
+        async_to_sync(run_ws_gift_and_cosmetic)()
+        self.assertEqual(GiftRecord.objects.filter(idempotency_key='ws-gift-idem-1').count(), 1)
+        self.assertEqual(RewardWallet.objects.get(user=self.user_a).balance, 75)

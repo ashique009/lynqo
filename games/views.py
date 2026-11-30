@@ -1,7 +1,9 @@
+import asyncio
 import uuid
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -9,7 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 
 from accounts.models import Conversation
 from accounts.serializers import MessageSerializer
-from .models import GameSession, CosmeticUnlock
+from .models import GameSession, UserCosmeticPreference
 from .config import (
     GAMES_ENABLED,
     GIFT_CATALOG,
@@ -38,10 +40,31 @@ from .session_service import (
 from .rewards import (
     get_or_create_wallet,
     get_or_create_prefs,
-    unlock_cosmetic_item,
+    get_unlocked_by_cat,
+    get_prefs_dict,
+    _sync_prefs_caches,
+    unlock_cosmetic_with_details,
     equip_cosmetic_item,
-    send_virtual_gift,
+    send_virtual_gift_by_conv_id,
 )
+
+
+async def _gather_group_sends(channel_layer, sends):
+    await asyncio.gather(*(channel_layer.group_send(g, p) for g, p in sends))
+
+
+def emit_gift_broadcast(conversation_id, sender_id, recipient_id, msg_data):
+    channel_layer = get_channel_layer()
+    if not channel_layer:
+        return
+    sends = [
+        (f"conv_{conversation_id}", {'type': 'broadcast_new_message', 'message': msg_data}),
+        (f"user_{recipient_id}", {'type': 'broadcast_new_message', 'message': msg_data}),
+        (f"user_{sender_id}", {'type': 'broadcast_new_message', 'message': msg_data}),
+        (f"user_{recipient_id}", {'type': 'broadcast_conversation_update', 'conversation_id': conversation_id, 'message': msg_data}),
+        (f"user_{sender_id}", {'type': 'broadcast_conversation_update', 'conversation_id': conversation_id, 'message': msg_data}),
+    ]
+    async_to_sync(_gather_group_sends)(channel_layer, sends)
 
 
 def _session_error_response(exc):
@@ -220,38 +243,30 @@ class RewardWalletView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        wallet = get_or_create_wallet(request.user.id)
-        prefs = get_or_create_prefs(request.user.id)
-        unlocks = CosmeticUnlock.objects.filter(user_id=request.user.id).values('category', 'item_key')
-        unlocked_by_cat = {'theme': ['original'], 'effect': [], 'bubble': [], 'badge': []}
-        for u in unlocks:
-            cat = u['category']
-            if cat in unlocked_by_cat and u['item_key'] not in unlocked_by_cat[cat]:
-                unlocked_by_cat[cat].append(u['item_key'])
-
+        uid = request.user.id
+        wallet = get_or_create_wallet(uid)
+        prefs_dict = get_prefs_dict(uid)
+        unlocked_by_cat = get_unlocked_by_cat(uid)
         transactions = wallet.transactions.all()[:30]
+        include_catalogs = request.query_params.get('include_catalogs', '1') != '0'
 
-        return Response({
+        payload = {
             'success': True,
             'wallet': RewardWalletSerializer(wallet).data,
-            'preferences': {
-                'equipped_theme': prefs.equipped_theme,
-                'equipped_effect': prefs.equipped_effect,
-                'equipped_bubble': prefs.equipped_bubble,
-                'equipped_badge': prefs.equipped_badge,
-                'effects_enabled': prefs.effects_enabled,
-            },
+            'preferences': prefs_dict,
             'unlocked': unlocked_by_cat,
             'transactions': RewardTransactionSerializer(transactions, many=True).data,
-            'catalogs': {
+        }
+        if include_catalogs:
+            payload['catalogs'] = {
                 'gifts': GIFT_CATALOG,
                 'themes': COSMETIC_THEMES,
                 'effects': COSMETIC_EFFECTS,
                 'bubbles': COSMETIC_BUBBLES,
                 'badges': ACHIEVEMENT_BADGES,
                 'reward_config': REWARD_CONFIG,
-            },
-        })
+            }
+        return Response(payload)
 
 
 class CosmeticUnlockView(APIView):
@@ -260,18 +275,27 @@ class CosmeticUnlockView(APIView):
     def post(self, request):
         category = request.data.get('category')
         item_key = request.data.get('item_key')
+        auto_equip = bool(request.data.get('auto_equip', False))
         try:
-            wallet, newly_unlocked = unlock_cosmetic_item(request.user, category, item_key)
+            wallet, newly_unlocked, tx, prefs_dict = unlock_cosmetic_with_details(
+                request.user, category, item_key, auto_equip=auto_equip
+            )
         except ValueError as exc:
             return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except PermissionError as exc:
             return Response({'success': False, 'message': str(exc)}, status=status.HTTP_402_PAYMENT_REQUIRED)
 
-        return Response({
+        resp = {
             'success': True,
             'newly_unlocked': newly_unlocked,
             'wallet': RewardWalletSerializer(wallet).data,
-        })
+            'unlocked': get_unlocked_by_cat(request.user.id),
+        }
+        if tx is not None:
+            resp['transaction'] = RewardTransactionSerializer(tx).data
+        if prefs_dict is not None:
+            resp['preferences'] = prefs_dict
+        return Response(resp)
 
 
 class CosmeticEquipView(APIView):
@@ -303,11 +327,20 @@ class EffectsToggleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        uid = request.user.id
         enabled = bool(request.data.get('effects_enabled', True))
-        prefs = get_or_create_prefs(request.user.id)
-        prefs.effects_enabled = enabled
-        prefs.save(update_fields=['effects_enabled', 'updated_at'])
-        return Response({'success': True, 'effects_enabled': prefs.effects_enabled})
+        updated = UserCosmeticPreference.objects.filter(user_id=uid).update(
+            effects_enabled=enabled,
+            updated_at=timezone.now(),
+        )
+        if updated == 0:
+            prefs = get_or_create_prefs(uid)
+            prefs.effects_enabled = enabled
+            prefs.save(update_fields=['effects_enabled', 'updated_at'])
+        prefs_dict = get_prefs_dict(uid)
+        prefs_dict['effects_enabled'] = enabled
+        _sync_prefs_caches(uid, prefs_dict)
+        return Response({'success': True, 'effects_enabled': enabled})
 
 
 class SendGiftView(APIView):
@@ -330,15 +363,23 @@ class SendGiftView(APIView):
             )
 
         try:
-            conv = Conversation.objects.get(id=conversation_id)
+            conv = Conversation.objects.only('id', 'participant_1_id', 'participant_2_id').get(id=conversation_id)
         except Conversation.DoesNotExist:
             return Response({'success': False, 'message': 'Conversation not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         if request.user.id not in (conv.participant_1_id, conv.participant_2_id):
             return Response({'success': False, 'message': 'Unauthorized.'}, status=status.HTTP_403_FORBIDDEN)
 
+        recipient_id = (
+            conv.participant_2_id
+            if conv.participant_1_id == request.user.id
+            else conv.participant_1_id
+        )
+
         try:
-            record, msg, wallet, created = send_virtual_gift(request.user, conv, gift_key, str(idempotency_key))
+            record, msg, wallet, created, badge_unlocked = send_virtual_gift_by_conv_id(
+                request.user, conv.id, recipient_id, gift_key, str(idempotency_key)
+            )
         except ValueError as exc:
             return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except PermissionError as exc:
@@ -346,28 +387,14 @@ class SendGiftView(APIView):
 
         msg_data = MessageSerializer(msg).data
         if created:
-            def _emit_gift():
-                channel_layer = get_channel_layer()
-                if channel_layer:
-                    recipient = conv.get_other_participant(request.user)
-                    async_to_sync(channel_layer.group_send)(
-                        f"conv_{conv.id}",
-                        {'type': 'broadcast_new_message', 'message': msg_data}
-                    )
-                    for uid in (recipient.id, request.user.id):
-                        async_to_sync(channel_layer.group_send)(
-                            f"user_{uid}",
-                            {'type': 'broadcast_new_message', 'message': msg_data}
-                        )
-                        async_to_sync(channel_layer.group_send)(
-                            f"user_{uid}",
-                            {'type': 'broadcast_conversation_update', 'conversation_id': conv.id, 'message': msg_data}
-                        )
-            transaction.on_commit(_emit_gift)
+            transaction.on_commit(
+                lambda: emit_gift_broadcast(conv.id, request.user.id, recipient_id, msg_data)
+            )
 
         return Response({
             'success': True,
             'message': msg_data,
             'wallet': RewardWalletSerializer(wallet).data,
             'created': created,
+            'newly_unlocked_badges': ['gift_master'] if badge_unlocked else [],
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
