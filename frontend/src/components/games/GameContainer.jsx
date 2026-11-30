@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react';
 import { Minimize2, Maximize2, LogOut, WifiOff, Clock, X, Check } from 'lucide-react';
-import { gameService, GameWebSocketClient } from '../../services/gameService';
+import { gameService } from '../../services/gameService';
+import { wsService } from '../../services/websocketService';
 import { GAMES_META } from './GameSelectorPanel';
 import VictoryRewardScreen from './VictoryRewardScreen';
 import { getOptimizedImageUrl } from '../../utils/imageUtils';
@@ -34,11 +35,9 @@ export default function GameContainer({
   onRefreshWallet,
 }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [optimisticMove, setOptimisticMove] = useState(null);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
-  const [oppConnected, setOppConnected] = useState(true);
-  const [wsConnected, setWsConnected] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(120);
-  const wsClientRef = useRef(null);
 
   const gameMeta = GAMES_META.find((g) => g.key === session?.game_type) || GAMES_META[0];
   const isInitiator = session?.initiator_id === currentUserId;
@@ -65,77 +64,92 @@ export default function GameContainer({
     if (prevId && prevId !== nextSession.id) {
       obsoleteSessionIdsRef?.current?.add(prevId);
     }
+    setOptimisticMove(null);
     setReward(null);
     setIsSubmitting(false);
     setSession(nextSession);
   }, [obsoleteSessionIdsRef, setReward, setSession]);
 
-  const isLiveOrCompleted = session?.status === 'ACTIVE' || session?.status === 'COMPLETED';
+  // Scoped optimistic payload: never leaks across session ID or version boundaries
+  const activeOptimisticMove =
+    optimisticMove &&
+    optimisticMove.sessionId === session?.id &&
+    optimisticMove.version === session?.version
+      ? optimisticMove.payload
+      : null;
 
-  // Dedicated GameConsumer WebSocket kept open seamlessly across ACTIVE -> COMPLETED -> rematch
+  // Clear optimistic local feedback whenever authoritative session version advances or after 4s safety
   useEffect(() => {
-    if (!session?.id || !isLiveOrCompleted || !token) return;
-    const activeSid = session.id;
+    setOptimisticMove(null);
+  }, [session?.id, session?.version]);
 
-    const client = new GameWebSocketClient(activeSid, token, {
-      onConnectionChange: (connected) => setWsConnected(connected),
-      onMessage: (data) => {
-        if (data.type === 'game.presence') {
-          if (data.user_id && data.user_id !== currentUserId) {
-            setOppConnected(Boolean(data.online));
-          }
-          return;
-        }
-        if (data.type === 'game.error') {
-          setIsSubmitting(false);
-          onToast?.(data.message || 'Invalid game action.', 'error');
-          return;
-        }
-        if (data.rematch_session) {
-          transitionToSession(data.rematch_session, activeSid);
-          return;
-        }
-        if (data.session) {
-          if (obsoleteSessionIdsRef?.current?.has(data.session.id)) {
-            return;
-          }
-          setSession((prev) => {
-            if (!prev) return data.session;
-            if (prev.id !== data.session.id) {
-              // Ignore late events from an older session if we already moved to a newer one
-              if (prev.status === 'ACTIVE' && data.session.status === 'COMPLETED') {
-                return prev;
-              }
-              return data.session;
-            }
-            if (data.session.version < prev.version) {
-              return prev;
-            }
-            return data.session;
-          });
-        }
-        if (data.reward) {
-          setReward(data.reward);
-          onRefreshWallet?.();
-        }
-      },
+  useEffect(() => {
+    if (!optimisticMove) return;
+    const t = setTimeout(() => setOptimisticMove(null), 4000);
+    return () => clearTimeout(t);
+  }, [optimisticMove]);
+
+  // Clear optimistic state immediately on rejected WS move, WS disconnect, and reconcile on WS reconnect
+  useEffect(() => {
+    const sessionId = session?.id;
+    const convId = session?.conversation_id;
+    const unsubError = wsService.on('game.error', (data) => {
+      if (!data?.session_id || String(data.session_id) === String(sessionId)) {
+        setOptimisticMove(null);
+        setIsSubmitting(false);
+      }
     });
-    wsClientRef.current = client;
-    client.connect();
-
+    const unsubDisconnect = wsService.on('disconnected', () => {
+      setOptimisticMove(null);
+      setIsSubmitting(false);
+    });
+    const unsubReconnect = wsService.on('connected', () => {
+      if (!sessionId) return;
+      setOptimisticMove(null);
+      setIsSubmitting(false);
+      gameService.getSession(sessionId).then((res) => {
+        const fetched = res?.session;
+        if (!fetched) return;
+        if (fetched.rematch_session && convId) {
+          gameService.getActiveForConversation(convId).then((activeRes) => {
+            if (activeRes?.session) transitionToSession(activeRes.session, sessionId);
+          }).catch(() => {});
+          return;
+        }
+        if (fetched.status === 'EXPIRED' || fetched.status === 'DECLINED' || fetched.status === 'CANCELLED' || fetched.status === 'ABANDONED') {
+          onClearSession();
+          return;
+        }
+        setSession((prev) => {
+          if (!prev) return fetched;
+          if (prev.id === fetched.id && fetched.version >= prev.version) return fetched;
+          return prev;
+        });
+      }).catch(() => {});
+    });
     return () => {
-      client.disconnect();
-      wsClientRef.current = null;
-      setWsConnected(false);
+      unsubError();
+      unsubDisconnect();
+      unsubReconnect();
     };
-  }, [session?.id, isLiveOrCompleted, token, currentUserId, obsoleteSessionIdsRef, transitionToSession, setSession, setReward, onToast, onRefreshWallet]);
+  }, [session?.id, session?.conversation_id, setSession, transitionToSession, onClearSession]);
 
   const handleMove = useCallback(async (payload) => {
     if (!session || isSubmitting) return;
+    setOptimisticMove({
+      sessionId: session.id,
+      version: session.version,
+      payload,
+    });
     const eventId = `${currentUserId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    if (wsClientRef.current && wsConnected) {
-      const sent = wsClientRef.current.sendMove(payload, eventId);
+    if (wsService.isConnected) {
+      const sent = wsService.send({
+        type: 'game.move',
+        session_id: session.id,
+        payload,
+        event_id: eventId,
+      });
       if (sent) return;
     }
 
@@ -148,11 +162,12 @@ export default function GameContainer({
         onRefreshWallet?.();
       }
     } catch (err) {
+      setOptimisticMove(null);
       onToast?.(err?.message || 'Move failed.', 'error');
     } finally {
       setIsSubmitting(false);
     }
-  }, [session, isSubmitting, currentUserId, wsConnected, setSession, setReward, onToast, onRefreshWallet]);
+  }, [session, isSubmitting, currentUserId, setSession, setReward, onToast, onRefreshWallet]);
 
   const handleAccept = async () => {
     setIsSubmitting(true);
@@ -205,8 +220,8 @@ export default function GameContainer({
 
   const handleRematch = async () => {
     if (!session || isSubmitting) return;
-    if (wsClientRef.current && wsConnected) {
-      const sent = wsClientRef.current.sendRematch();
+    if (wsService.isConnected) {
+      const sent = wsService.send({ type: 'game.rematch', session_id: session.id });
       if (sent) return;
     }
     setIsSubmitting(true);
@@ -256,10 +271,10 @@ export default function GameContainer({
       <div className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-white/10">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-sm font-bold text-white truncate">{gameMeta.name}</span>
-          {session.status === 'ACTIVE' && !oppConnected && (
+          {session.status === 'ACTIVE' && !oppProfile?.is_online && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-medium">
               <WifiOff className="w-3 h-3" />
-              Opponent disconnected
+              Opponent offline
             </span>
           )}
         </div>
@@ -371,6 +386,7 @@ export default function GameContainer({
             currentUserId={currentUserId}
             onMove={handleMove}
             isSubmitting={isSubmitting}
+            optimisticMove={activeOptimisticMove}
           />
         </Suspense>
       )}

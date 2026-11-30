@@ -6,7 +6,7 @@ const CHOICES = [
   { key: 'scissors', label: 'Scissors', emoji: '✂️' },
 ];
 
-export default function RockPaperScissorsGame({ session, currentUserId, onMove, isSubmitting }) {
+export default function RockPaperScissorsGame({ session, currentUserId, onMove, isSubmitting, optimisticMove }) {
   const state = session.state || {};
   const scores = state.scores || {};
   const oppId = session.initiator_id === currentUserId ? session.opponent_id : session.initiator_id;
@@ -42,8 +42,8 @@ export default function RockPaperScissorsGame({ session, currentUserId, onMove, 
         <div className="space-y-3">
           <div className="grid grid-cols-3 gap-2.5">
             {CHOICES.map((c) => {
-              const selected = state.my_choice === c.key;
-              const disabled = state.my_submitted || isSubmitting;
+              const selected = (state.my_choice || optimisticMove?.choice) === c.key;
+              const disabled = state.my_submitted || Boolean(optimisticMove?.choice) || isSubmitting;
               return (
                 <button
                   key={c.key}

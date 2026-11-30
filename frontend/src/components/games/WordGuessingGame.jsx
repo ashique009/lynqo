@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
-export default function WordGuessingGame({ session, currentUserId, onMove, isSubmitting }) {
+export default function WordGuessingGame({ session, currentUserId, onMove, isSubmitting, optimisticMove }) {
   const [secretInput, setSecretInput] = useState('');
   const [inputError, setInputError] = useState('');
   const state = session.state || {};
@@ -101,7 +101,9 @@ export default function WordGuessingGame({ session, currentUserId, onMove, isSub
           {isGuesser && session.status === 'ACTIVE' && (
             <div className="grid grid-cols-7 gap-1.5 pt-1">
               {ALPHABET.map((letter) => {
-                const used = guessed.includes(letter);
+                const isConfirmedUsed = guessed.includes(letter);
+                const isOptimistic = !isConfirmedUsed && optimisticMove?.letter === letter;
+                const used = isConfirmedUsed || isOptimistic;
                 return (
                   <button
                     key={letter}
@@ -109,7 +111,9 @@ export default function WordGuessingGame({ session, currentUserId, onMove, isSub
                     disabled={used || isSubmitting}
                     onClick={() => onMove({ letter })}
                     className={`h-9 rounded-lg text-xs font-bold transition-all ${
-                      used
+                      isOptimistic
+                        ? 'bg-[#8B68F6]/35 text-white border border-[#A78BFA] scale-95 opacity-80'
+                        : isConfirmedUsed
                         ? wrong.includes(letter)
                           ? 'bg-rose-500/20 text-rose-300/50 border border-rose-500/20'
                           : 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/30'

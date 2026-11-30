@@ -379,3 +379,88 @@ class GamesAndRewardsTestCase(TransactionTestCase):
                 await comm_b.disconnect()
 
         async_to_sync(run_rematch_cycles)()
+
+    @override_settings(CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
+    def test_chat_ws_shared_gameplay_no_head_of_line_blocking_and_error_reconcile(self):
+        import time
+        from unittest.mock import patch
+        from games import session_service
+
+        sid, session_data = self._invite_and_accept('tic_tac_toe')
+        first_turn = session_data['current_turn_user_id']
+        first_token = self.sess_a.token if first_turn == self.user_a.id else self.sess_b.token
+        second_token = self.sess_b.token if first_turn == self.user_a.id else self.sess_a.token
+
+        orig_submit = session_service.submit_move
+
+        def slow_submit(*args, **kwargs):
+            time.sleep(0.15)
+            return orig_submit(*args, **kwargs)
+
+        async def run_shared_ws():
+            comm_first = WebsocketCommunicator(application, f"/ws/chat/?token={first_token}")
+            comm_second = WebsocketCommunicator(application, f"/ws/chat/?token={second_token}")
+            ok1, _ = await comm_first.connect()
+            ok2, _ = await comm_second.connect()
+            self.assertTrue(ok1 and ok2)
+
+            # Drain presence messages
+            while not await comm_first.receive_nothing(timeout=0.05):
+                await comm_first.receive_json_from()
+            while not await comm_second.receive_nothing(timeout=0.05):
+                await comm_second.receive_json_from()
+
+            # Send a slow game.move immediately followed by chat_message and ping on the same socket
+            with patch('games.session_service.submit_move', side_effect=slow_submit):
+                await comm_first.send_json_to({
+                    'type': 'game.move',
+                    'session_id': sid,
+                    'event_id': 'shared-m1',
+                    'payload': {'cell': 4},
+                })
+                await comm_first.send_json_to({
+                    'type': 'chat_message',
+                    'conversation_id': self.conv.id,
+                    'content': 'msg during move',
+                    'client_message_id': 'c-hol-1',
+                })
+                await comm_first.send_json_to({'type': 'ping'})
+
+                # pong must arrive BEFORE the delayed game.state (no head-of-line blocking)
+                seen_types_first = []
+                for _ in range(3):
+                    msg = await comm_first.receive_json_from(timeout=3)
+                    seen_types_first.append(msg.get('type'))
+                self.assertIn('pong', seen_types_first)
+                self.assertIn('message_ack', seen_types_first)
+                self.assertIn('game.state', seen_types_first)
+                self.assertLess(
+                    seen_types_first.index('pong'),
+                    seen_types_first.index('game.state'),
+                    f"Expected pong before slow game.state, got {seen_types_first}",
+                )
+
+            # Second player should receive both chat message and game.state
+            seen_second = []
+            for _ in range(3):
+                if await comm_second.receive_nothing(timeout=0.5):
+                    break
+                seen_second.append(await comm_second.receive_json_from())
+            self.assertTrue(any(m.get('type') == 'new_message' and m['message']['content'] == 'msg during move' for m in seen_second))
+            self.assertTrue(any(m.get('type') == 'game.state' and m['session']['state']['board'][4] == 'X' for m in seen_second))
+
+            # Rejected move over shared /ws/chat/ must emit game.error with session_id so UI clears optimisticMove
+            await comm_first.send_json_to({
+                'type': 'game.move',
+                'session_id': sid,
+                'event_id': 'shared-bad',
+                'payload': {'cell': 4},
+            })
+            err_msg = await comm_first.receive_json_from(timeout=3)
+            self.assertEqual(err_msg.get('type'), 'game.error')
+            self.assertEqual(err_msg.get('session_id'), str(sid))
+
+            await comm_first.disconnect()
+            await comm_second.disconnect()
+
+        async_to_sync(run_shared_ws)()

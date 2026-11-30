@@ -1,7 +1,7 @@
 import React from 'react';
 import { CheckCircle2 } from 'lucide-react';
 
-export default function KnowMeGame({ session, currentUserId, onMove, isSubmitting }) {
+export default function KnowMeGame({ session, currentUserId, onMove, isSubmitting, optimisticMove }) {
   const state = session.state || {};
   const q = state.current_question;
   const isSubject = state.subject_id === currentUserId;
@@ -46,8 +46,8 @@ export default function KnowMeGame({ session, currentUserId, onMove, isSubmittin
 
           <div className="grid grid-cols-1 gap-2">
             {(q.options || []).map((opt, idx) => {
-              const selected = state.my_choice === idx;
-              const disabled = state.my_submitted || isSubmitting;
+              const selected = (state.my_choice ?? optimisticMove?.answer_index) === idx;
+              const disabled = state.my_submitted || optimisticMove?.answer_index !== undefined || isSubmitting;
               return (
                 <button
                   key={idx}

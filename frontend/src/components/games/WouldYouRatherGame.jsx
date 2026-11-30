@@ -1,7 +1,7 @@
 import React from 'react';
 import { HeartHandshake, CheckCircle2 } from 'lucide-react';
 
-export default function WouldYouRatherGame({ session, currentUserId, onMove, isSubmitting }) {
+export default function WouldYouRatherGame({ session, currentUserId, onMove, isSubmitting, optimisticMove }) {
   const state = session.state || {};
   const q = state.current_question;
   const roundIdx = state.round_index || 0;
@@ -41,8 +41,8 @@ export default function WouldYouRatherGame({ session, currentUserId, onMove, isS
           <div className="text-center text-sm font-semibold text-white">Would you rather...</div>
           {['A', 'B'].map((optKey) => {
             const text = optKey === 'A' ? q.option_a : q.option_b;
-            const selected = state.my_choice === optKey;
-            const disabled = state.my_submitted || isSubmitting;
+            const selected = (state.my_choice || optimisticMove?.choice) === optKey;
+            const disabled = state.my_submitted || Boolean(optimisticMove?.choice) || isSubmitting;
             return (
               <button
                 key={optKey}

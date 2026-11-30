@@ -48,6 +48,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         self._conv_participants = {}
         self._delivered_msg_ids = deque(maxlen=128)
         self._profile_id = None
+        self._disconnected = False
+        self._bg_tasks = set()
+        self._chat_queue = asyncio.Queue()
+        self._chat_worker_task = None
         self.user = await self.authenticate_connection()
         if not self.user:
             await self.close(code=4001)
@@ -67,7 +71,46 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         # Send current online status of all contacts to this newly connected user
         await self.send_contacts_presence()
 
+    async def _safe_send_json(self, content):
+        if getattr(self, '_disconnected', False):
+            return
+        try:
+            await self.send_json(content)
+        except Exception:
+            pass
+
+    def _spawn_bg_task(self, coro):
+        """Run a handler asynchronously so receive_json never head-of-line blocks on DB/Redis."""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _chat_worker(self):
+        """Process chat_message frames sequentially in arrival order without blocking gameplay or pings."""
+        while True:
+            item = await self._chat_queue.get()
+            try:
+                if item is None:
+                    return
+                await self.handle_chat_message(item)
+            except Exception:
+                pass
+            finally:
+                self._chat_queue.task_done()
+
+    def _enqueue_chat(self, data):
+        if self._chat_worker_task is None or self._chat_worker_task.done():
+            self._chat_worker_task = self._spawn_bg_task(self._chat_worker())
+        self._chat_queue.put_nowait(data)
+
     async def disconnect(self, close_code):
+        self._disconnected = True
+        try:
+            if hasattr(self, '_chat_queue') and self._chat_queue is not None:
+                self._chat_queue.put_nowait(None)
+        except Exception:
+            pass
         try:
             if hasattr(self, 'user') and self.user:
                 active_count = await database_sync_to_async(remove_user_channel)(self.user.id, self.channel_name)
@@ -91,7 +134,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                     cache.touch(key, 3600)
                 except Exception:
                     pass
-            await self.send_json({'type': 'pong'})
+            await self._safe_send_json({'type': 'pong'})
             return
 
         if msg_type == 'join_conversation':
@@ -100,7 +143,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 group_name = f"conv_{conv_id}"
                 await self.channel_layer.group_add(group_name, self.channel_name)
                 self.joined_groups.add(group_name)
-                await self.send_json({'type': 'joined_conversation', 'conversation_id': conv_id})
+                await self._safe_send_json({'type': 'joined_conversation', 'conversation_id': conv_id})
 
         elif msg_type == 'leave_conversation':
             conv_id = content.get('conversation_id')
@@ -111,16 +154,65 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 self._conv_participants.pop(str(conv_id), None)
 
         elif msg_type == 'chat_message':
-            await self.handle_chat_message(content)
+            self._enqueue_chat(content)
 
         elif msg_type == 'typing':
-            await self.handle_typing(content)
+            self._spawn_bg_task(self.handle_typing(content))
 
         elif msg_type == 'mark_delivered':
-            await self.handle_mark_delivered(content)
+            self._spawn_bg_task(self.handle_mark_delivered(content))
 
         elif msg_type == 'mark_seen':
-            await self.handle_mark_seen(content)
+            self._spawn_bg_task(self.handle_mark_seen(content))
+
+        elif msg_type in ('game.move', 'game.rematch', 'game.abandon'):
+            self._spawn_bg_task(self.handle_game_action(content))
+
+    async def handle_game_action(self, content):
+        from games.models import GameSession
+        from games.session_service import (
+            submit_move, request_rematch, abandon_session,
+            build_chat_game_payloads, SessionError,
+        )
+        msg_type = content.get('type')
+        session_id = content.get('session_id')
+        if not session_id:
+            await self._safe_send_json({'type': 'game.error', 'message': 'Missing session_id'})
+            return
+        try:
+            if msg_type == 'game.move':
+                session, rewards_map = await database_sync_to_async(submit_move)(
+                    session_id, self.user, content.get('payload') or {},
+                    event_id=content.get('event_id'), emit=False,
+                )
+                if session.status == GameSession.STATUS_COMPLETED:
+                    extra = {
+                        uid: {'reward': rewards_map.get(uid)}
+                        for uid in (session.initiator_id, session.opponent_id)
+                    }
+                    payloads = await database_sync_to_async(build_chat_game_payloads)(
+                        'game.complete', session, extra=extra
+                    )
+                else:
+                    payloads = await database_sync_to_async(build_chat_game_payloads)('game.state', session)
+                await asyncio.gather(*[self.channel_layer.group_send(g, p) for g, p in payloads])
+            elif msg_type == 'game.rematch':
+                session, new_session = await database_sync_to_async(request_rematch)(
+                    session_id, self.user, emit=False
+                )
+                if new_session:
+                    payloads = await database_sync_to_async(build_chat_game_payloads)('game.start', new_session)
+                else:
+                    payloads = await database_sync_to_async(build_chat_game_payloads)('game.rematch', session)
+                await asyncio.gather(*[self.channel_layer.group_send(g, p) for g, p in payloads])
+            elif msg_type == 'game.abandon':
+                session = await database_sync_to_async(abandon_session)(session_id, self.user, emit=False)
+                payloads = await database_sync_to_async(build_chat_game_payloads)('game.abandon', session)
+                await asyncio.gather(*[self.channel_layer.group_send(g, p) for g, p in payloads])
+        except SessionError as exc:
+            await self._safe_send_json({'type': 'game.error', 'session_id': str(session_id), 'message': exc.message})
+        except Exception:
+            await self._safe_send_json({'type': 'game.error', 'session_id': str(session_id), 'message': 'Game action failed.'})
 
     async def handle_chat_message(self, data):
         conv_id = data.get('conversation_id')

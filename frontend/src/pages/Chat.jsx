@@ -1346,9 +1346,12 @@ export const Chat = () => {
       wsService.on('game.decline', handleGameWs),
       wsService.on('game.cancel', handleGameWs),
       wsService.on('game.start', handleGameWs),
+      wsService.on('game.state', handleGameWs),
+      wsService.on('game.rematch', handleGameWs),
       wsService.on('game.complete', handleGameWs),
       wsService.on('game.expired', handleGameWs),
       wsService.on('game.abandon', handleGameWs),
+      wsService.on('game.error', (d) => showToast(d?.message || 'Invalid game action.', 'error')),
     ];
 
     return () => {
