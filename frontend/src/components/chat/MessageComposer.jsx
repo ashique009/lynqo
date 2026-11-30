@@ -6,6 +6,7 @@ import { wsService } from '../../services/websocketService';
 import useVoiceRecorder from '../../hooks/useVoiceRecorder';
 import CameraCaptureModal from '../CameraCaptureModal';
 import { ReplyPreview } from './ReplyPreview';
+import { prefetchGiftDrawer } from '../../utils/prefetch';
 
 const formatRecordingTime = (sec) => {
   if (!sec || isNaN(sec)) return '0:00';
@@ -165,8 +166,8 @@ export const MessageComposer = React.memo(({
 
   return (
     <>
-      {/* Docked Apple-inspired Liquid Glass Composer (never overlaps messages) */}
-      <div ref={composerRef} className="relative shrink-0 z-20 px-2.5 sm:px-4 pt-1 pb-safe">
+      {/* Floating Apple-inspired Liquid Glass Composer */}
+      <div ref={composerRef} className="absolute bottom-0 left-0 right-0 z-20 px-2.5 sm:px-4 pt-2 pb-safe pointer-events-none">
         <div className="pointer-events-auto">
           <ReplyPreview
             replyingTo={replyingTo}
@@ -354,6 +355,8 @@ export const MessageComposer = React.memo(({
               {onOpenGifts && (
                 <button
                   type="button"
+                  onMouseEnter={prefetchGiftDrawer}
+                  onPointerDown={prefetchGiftDrawer}
                   onClick={onOpenGifts}
                   className="liquid-glass-circle w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center text-[#F472B6] active:scale-90 transition-transform duration-150 cursor-pointer shrink-0"
                   title="Send a gift"

@@ -2,8 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Send } from 'lucide-react';
 import { SwipeableMessageItem } from '../SwipeableMessageItem';
 
-const INITIAL_RENDER_WINDOW = 250;
-const WINDOW_STEP = 200;
+const INITIAL_RENDER_WINDOW = 80;
+const WINDOW_STEP = 80;
 
 const formatDateLabel = (isoString) => {
   if (!isoString) return '';
@@ -93,7 +93,6 @@ export const MessageList = React.memo(({
       onScroll={onScroll}
       style={{
         opacity: isLoading || messages.length === 0 || isPositionReady ? 1 : 0,
-        paddingBottom: '16px',
       }}
       className="flex-grow rounded-t-[24px] z-10 px-3 sm:px-4 md:px-6 pt-4 overflow-y-auto overflow-x-hidden bg-transparent relative min-h-0 overscroll-contain"
     >
@@ -207,6 +206,12 @@ export const MessageList = React.memo(({
         </div>
       )}
 
+      {/* Transparent bottom clearance spacer so latest message & timestamp stay clear above the floating composer */}
+      <div
+        style={{ height: `${Math.max(composerHeight + 16, 96)}px` }}
+        className="shrink-0 pointer-events-none"
+        aria-hidden="true"
+      />
       <div ref={messagesEndRef} />
     </div>
   );

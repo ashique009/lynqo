@@ -35,11 +35,12 @@ export const AuthProvider = ({ children }) => {
   tokenRef.current = token;
 
   const clearAuth = useCallback(() => {
+    cacheInvalidate();
+    setCacheUserScope(null);
+    clearMediaCache();
     localStorage.removeItem('lynqo_token');
     localStorage.removeItem('lynqo_profile');
-    setCacheUserScope(null);
-    cacheInvalidate();
-    clearMediaCache();
+    localStorage.removeItem('lynqo_cosmetic_prefs');
     setToken(null);
     setProfile(null);
     wsService.disconnect();
@@ -76,7 +77,7 @@ export const AuthProvider = ({ children }) => {
     }
   }, [token, fetchCurrentProfile]);
 
-  // Recover session and WebSocket safely when network reconnects
+  // Recover session and WebSocket safely when network reconnects or PWA returns to foreground
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleOnline = () => {
@@ -86,8 +87,17 @@ export const AuthProvider = ({ children }) => {
         fetchCurrentProfile(activeToken);
       }
     };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && tokenRef.current) {
+        wsService.connect(tokenRef.current);
+      }
+    };
     window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [fetchCurrentProfile]);
 
   const login = async (username, password) => {

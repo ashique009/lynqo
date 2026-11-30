@@ -1,6 +1,7 @@
 import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { prefetchRoute } from '../utils/prefetch';
 import {
   MessageSquare, UserPlus, Users, UserCheck,
   Settings, LogOut, KeyRound
@@ -34,6 +35,8 @@ export const Sidebar = () => {
             <NavLink
               key={item.name}
               to={item.path}
+              onMouseEnter={() => prefetchRoute(item.path)}
+              onPointerDown={() => prefetchRoute(item.path)}
               className={({ isActive }) =>
                 `flex items-center gap-3 px-3.5 py-3 rounded-2xl font-semibold text-xs transition-all ${
                   isActive

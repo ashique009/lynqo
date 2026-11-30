@@ -2,6 +2,7 @@ import React from 'react';
 import { ChevronLeft, WifiOff, Gamepad2 } from 'lucide-react';
 import { getOptimizedImageUrl } from '../../utils/imageUtils';
 import { BADGE_META } from '../../context/CosmeticsContext';
+import { prefetchGameUi } from '../../utils/prefetch';
 
 export const ChatHeader = React.memo(({
   otherUser,
@@ -65,6 +66,8 @@ export const ChatHeader = React.memo(({
           {onToggleGamePanel && (
             <button
               type="button"
+              onMouseEnter={prefetchGameUi}
+              onPointerDown={prefetchGameUi}
               onClick={onToggleGamePanel}
               aria-label="Toggle games panel"
               aria-expanded={Boolean(isGamePanelOpen)}

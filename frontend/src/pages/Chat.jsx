@@ -7,7 +7,9 @@ import { useCosmetics } from '../context/CosmeticsContext';
 import { chatService } from '../services/chatService';
 import { gameService } from '../services/gameService';
 import { wsService } from '../services/websocketService';
-import { cacheGet, cacheSet } from '../utils/cache';
+import { cacheGet, cacheSet, getCacheUserScope } from '../utils/cache';
+import { idbEnqueueOutbox, idbGetOutbox, idbRemoveOutbox } from '../utils/localDb';
+import { prefetchGameUi, prefetchGiftDrawer } from '../utils/prefetch';
 import { mergeMessages } from '../utils/messageUtils';
 import { audioPlayerManager } from '../utils/audioPlayerManager';
 import { compressImageFile } from '../utils/imageUtils';
@@ -34,7 +36,7 @@ export const Chat = () => {
   const location = useLocation();
   const { profile, token } = useAuth();
   const { showToast } = useToast();
-  const { wallet, preferences, catalogs, refreshWallet, updateBalance } = useCosmetics();
+  const { preferences, refreshWallet, updateBalance } = useCosmetics();
   const navigate = useNavigate();
 
   // Isolated Gaming, Gifts & Rewards state (never triggers MessageList re-renders)
@@ -267,7 +269,77 @@ export const Chat = () => {
     }
   }, [scrollToBottom]);
 
-  // 1. Load initial conversation details and message history
+  // Rehydrate & flush offline/interrupted text messages cleanly in FIFO order without silent loss
+  const outboxFlushingRef = useRef(false);
+  const flushingIdsRef = useRef(new Set());
+  const flushOutbox = useCallback(async (targetConvId = activeConvIdRef.current, force = false) => {
+    if (outboxFlushingRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const scope = getCacheUserScope();
+    if (!scope || scope === 'anonymous') return;
+
+    outboxFlushingRef.current = true;
+    try {
+      const queued = await idbGetOutbox(scope);
+      const now = Date.now();
+      for (const item of queued) {
+        if (!item?.clientMessageId || !item?.conversationId) continue;
+        if (flushingIdsRef.current.has(item.clientMessageId)) continue;
+        // Skip ultra-recent in-flight WS sends unless explicitly triggered by reconnect/force
+        if (!force && item.createdAt && now - item.createdAt < 1500) continue;
+
+        flushingIdsRef.current.add(item.clientMessageId);
+        try {
+          if (String(item.conversationId) === String(targetConvId)) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.client_message_id === item.clientMessageId && m.status === 'failed'
+                  ? { ...m, status: 'sending' }
+                  : m
+              )
+            );
+          }
+          const sentWs = wsService.sendMessage(
+            item.conversationId,
+            item.content,
+            item.clientMessageId,
+            item.replyToId || null
+          );
+          if (!sentWs) {
+            const res = await chatService.sendMessage(
+              item.conversationId,
+              item.content,
+              item.clientMessageId,
+              item.replyToId || null
+            );
+            if (res?.success) {
+              await idbRemoveOutbox(item.clientMessageId);
+              if (String(item.conversationId) === String(targetConvId) && res.message) {
+                setMessages((prev) => {
+                  const merged = mergeMessages(prev, [res.message]);
+                  cacheSet(`conv_msgs_${item.conversationId}`, merged, 60);
+                  return merged;
+                });
+              }
+            }
+          }
+        } catch (err) {
+          // Stop flushing if still offline / network error; drop permanently invalid items (4xx)
+          if (err?.status && err.status >= 400 && err.status < 500) {
+            await idbRemoveOutbox(item.clientMessageId);
+          } else {
+            break;
+          }
+        } finally {
+          flushingIdsRef.current.delete(item.clientMessageId);
+        }
+      }
+    } finally {
+      outboxFlushingRef.current = false;
+    }
+  }, []);
+
+  // Load initial conversation details and message history
   useEffect(() => {
     let isCurrent = true;
     const currentId = conversationId;
@@ -428,14 +500,53 @@ export const Chat = () => {
       }
     };
 
+    // Hydrate any locally queued offline outbox messages for this conversation
+    const scope = getCacheUserScope();
+    if (scope && scope !== 'anonymous') {
+      idbGetOutbox(scope, currentId).then((queuedItems) => {
+        if (!isCurrent || activeConvIdRef.current !== currentId || queuedItems.length === 0) return;
+        const queuedMsgs = queuedItems.map((q) => ({
+          id: `temp-${q.clientMessageId}`,
+          client_message_id: q.clientMessageId,
+          conversation_id: Number(currentId),
+          sender_profile_id: profileRef.current?.profile_id,
+          sender_display_name: profileRef.current?.display_name,
+          content: q.content,
+          status: 'sending',
+          created_at: q.createdAtIso || new Date(q.createdAt || Date.now()).toISOString(),
+          reply_to_id: q.replyToId || null,
+        }));
+        setMessages((prev) => mergeMessages(prev, queuedMsgs));
+        if (wsService.isConnected) {
+          flushOutbox(currentId);
+        }
+      }).catch(() => {});
+    }
+
     loadInitialData();
 
     const unsubStatus = wsService.on('connection_status', (data) => {
       setIsWsConnected(data.isConnected);
       if (data.isConnected && isCurrent && activeConvIdRef.current === currentId) {
+        flushOutbox(currentId, true);
         syncMissedMessages(currentId);
       }
     });
+
+    const handleVisibilityRecovery = () => {
+      if (document.visibilityState === 'visible' && isCurrent && activeConvIdRef.current === currentId) {
+        flushOutbox(currentId, true);
+        syncMissedMessages(currentId);
+      }
+    };
+    const handleOnlineRecovery = () => {
+      if (isCurrent && activeConvIdRef.current === currentId) {
+        flushOutbox(currentId, true);
+        syncMissedMessages(currentId);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRecovery);
+    window.addEventListener('online', handleOnlineRecovery);
 
     const unsubMsg = wsService.on('new_message', (data) => {
       const rawMsg = data.message;
@@ -506,6 +617,7 @@ export const Chat = () => {
 
     const unsubAck = wsService.on('message_ack', (data) => {
       if (data?.client_message_id) {
+        idbRemoveOutbox(data.client_message_id);
         const cleaner = pendingAckCleanersRef.current.get(data.client_message_id);
         if (cleaner) {
           cleaner();
@@ -642,10 +754,12 @@ export const Chat = () => {
       unsubPresence();
       unsubEdit();
       unsubDelete();
+      document.removeEventListener('visibilitychange', handleVisibilityRecovery);
+      window.removeEventListener('online', handleOnlineRecovery);
       if (otherTypingTimeoutRef.current) clearTimeout(otherTypingTimeoutRef.current);
       if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     };
-  }, [conversationId, scrollToBottom, syncMissedMessages, showToast]);
+  }, [conversationId, scrollToBottom, syncMissedMessages, flushOutbox, showToast]);
 
   // Close menu on click outside, scroll, Escape
   useEffect(() => {
@@ -1013,12 +1127,28 @@ export const Chat = () => {
       setTimeout(() => scrollToBottom('smooth'), 50);
     });
 
-    const sentWs = wsService.sendMessage(currentId, text, clientMsgId, replyToId);
+    // Persist immediately to IndexedDB outbox so abrupt WS disconnects never silently drop pending messages
+    idbEnqueueOutbox(getCacheUserScope(), {
+      clientMessageId: clientMsgId,
+      conversationId: Number(currentId),
+      content: text,
+      replyToId,
+      createdAtIso: optimisticMsg.created_at,
+      status: 'pending',
+    });
+
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const sentWs = !isOffline && wsService.sendMessage(currentId, text, clientMsgId, replyToId);
     if (!sentWs) {
+      if (isOffline) {
+        showToast('Offline — message queued to send automatically.', 'info');
+        return;
+      }
       const clearBusy = markBusy();
       try {
         const res = await chatService.sendMessage(currentId, text, clientMsgId, replyToId);
         if (res.success && activeConvIdRef.current === currentId) {
+          idbRemoveOutbox(clientMsgId);
           setMessages((prev) => {
             const merged = mergeMessages(prev, [res.message]);
             cacheSet(`conv_msgs_${currentId}`, merged, 60);
@@ -1026,14 +1156,19 @@ export const Chat = () => {
           });
         }
       } catch (err) {
-        setMessages((prev) => {
-          const updated = prev.map((m) =>
-            m.client_message_id === clientMsgId ? { ...m, status: 'failed' } : m
-          );
-          cacheSet(`conv_msgs_${currentId}`, updated, 60);
-          return updated;
-        });
-        showToast(err.message || 'Failed to send message. Tap Retry.', 'error');
+        if (!err?.status) {
+          showToast('Connection unstable — message queued for auto-retry.', 'info');
+        } else {
+          idbRemoveOutbox(clientMsgId);
+          setMessages((prev) => {
+            const updated = prev.map((m) =>
+              m.client_message_id === clientMsgId ? { ...m, status: 'failed' } : m
+            );
+            cacheSet(`conv_msgs_${currentId}`, updated, 60);
+            return updated;
+          });
+          showToast(err.message || 'Failed to send message. Tap Retry.', 'error');
+        }
       } finally {
         clearBusy();
       }
@@ -1334,11 +1469,11 @@ export const Chat = () => {
       }
     };
 
-    // Idle prefetch of GameSelectorPanel & GameContainer so opening games feels instant
+    // Idle prefetch of Game & Gift modules so opening panels feels instant
     const prefetchTimer = setTimeout(() => {
-      import('../components/games/GameSelectorPanel').catch(() => {});
-      import('../components/games/GameContainer').catch(() => {});
-    }, 1500);
+      prefetchGameUi();
+      prefetchGiftDrawer();
+    }, 350);
 
     const unsubs = [
       wsService.on('game.invite', handleGameWs),
@@ -1432,7 +1567,6 @@ export const Chat = () => {
             onClose={() => setIsGamePanelOpen(false)}
             onSelectGame={handleSelectGame}
             onOpenRewards={() => setIsRewardsOpen(true)}
-            coinBalance={wallet?.balance ?? 0}
             hasActiveSession={Boolean(gameSession && gameSession.status !== 'COMPLETED')}
             isInviting={isInvitingGame}
           />
@@ -1497,16 +1631,16 @@ export const Chat = () => {
       />
 
       {isGiftDrawerOpen && (
-        <Suspense fallback={null}>
-          <GiftDrawer
-            isOpen={isGiftDrawerOpen}
-            onClose={() => setIsGiftDrawerOpen(false)}
-            gifts={catalogs?.gifts}
-            balance={wallet?.balance ?? 0}
-            onSendGift={handleSendGift}
-            onOpenGames={() => setIsGamePanelOpen(true)}
-          />
-        </Suspense>
+        <div style={{ bottom: `${composerHeight}px` }} className="absolute left-0 right-0 z-30 pointer-events-auto">
+          <Suspense fallback={null}>
+            <GiftDrawer
+              isOpen={isGiftDrawerOpen}
+              onClose={() => setIsGiftDrawerOpen(false)}
+              onSendGift={handleSendGift}
+              onOpenGames={() => setIsGamePanelOpen(true)}
+            />
+          </Suspense>
+        </div>
       )}
 
       <MessageComposer

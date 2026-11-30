@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { registerSW } from 'virtual:pwa-register'
 import './index.css'
 import App from './App.jsx'
+import { hydrateUserCache } from './utils/cache.js'
 
 let pendingSwUpdate = null
 
@@ -39,8 +40,16 @@ if (typeof window !== 'undefined') {
   } catch {}
 }
 
-createRoot(document.getElementById('root')).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+const mountApp = () => {
+  createRoot(document.getElementById('root')).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  )
+}
+
+// Hydrate local-first IndexedDB cache before frame 1 (capped at 45ms so cold boot never stalls)
+Promise.race([
+  hydrateUserCache().catch(() => false),
+  new Promise((resolve) => setTimeout(resolve, 45)),
+]).then(mountApp)

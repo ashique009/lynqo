@@ -65,6 +65,15 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+button,
+a,
+[role="button"],
+input,
+textarea,
+select {
+  touch-action: manipulation;
+}
+
 /* Prevent iOS Safari auto-zoom on input focus */
 @media (max-width: 767px) {
   input,
@@ -452,6 +461,7 @@ html.dark .chat-liquid-bg {
 /* Long conversation offscreen rendering optimization */
 .message-row-opt {
   content-visibility: auto;
+  contain: layout style;
   contain-intrinsic-size: auto 72px;
 }
 

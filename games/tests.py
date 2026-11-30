@@ -464,3 +464,22 @@ class GamesAndRewardsTestCase(TransactionTestCase):
             await comm_second.disconnect()
 
         async_to_sync(run_shared_ws)()
+
+    def test_health_endpoint_restricts_diagnostics_to_staff(self):
+        # Anonymous public request gets minimal non-sensitive status only
+        pub_resp = self.client_a.get('/health/') if hasattr(self, 'client_a') else self.client.get('/health/')
+        anon = APIClient()
+        pub_data = anon.get('/health/').json()
+        self.assertEqual(set(pub_data.keys()), {'status', 'app', 'database', 'cache'})
+
+        # Staff bearer token receives full timing & locality diagnostics
+        staff_user = User.objects.create_user(username='staff_health', password='pass1234', is_staff=True)
+        staff_sess = ProfileSession.create_session(staff_user)
+        staff_client = APIClient()
+        staff_client.credentials(HTTP_AUTHORIZATION=f'Bearer {staff_sess.token}')
+        staff_data = staff_client.get('/health/').json()
+        self.assertIn('db_ms', staff_data)
+        self.assertIn('redis_ms', staff_data)
+        self.assertIn('db_location', staff_data)
+        self.assertIn('redis_location', staff_data)
+        self.assertIn('channel_layer', staff_data)

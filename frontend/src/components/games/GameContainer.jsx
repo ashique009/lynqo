@@ -89,7 +89,7 @@ export default function GameContainer({
     return () => clearTimeout(t);
   }, [optimisticMove]);
 
-  // Clear optimistic state immediately on rejected WS move, WS disconnect, and reconcile on WS reconnect
+  // Clear optimistic state immediately on rejected WS move or WS disconnect, and reconcile on WS reconnect
   useEffect(() => {
     const sessionId = session?.id;
     const convId = session?.conversation_id;
@@ -99,11 +99,12 @@ export default function GameContainer({
         setIsSubmitting(false);
       }
     });
-    const unsubDisconnect = wsService.on('disconnected', () => {
-      setOptimisticMove(null);
-      setIsSubmitting(false);
-    });
-    const unsubReconnect = wsService.on('connected', () => {
+    const unsubStatus = wsService.on('connection_status', (statusData) => {
+      if (!statusData?.isConnected) {
+        setOptimisticMove(null);
+        setIsSubmitting(false);
+        return;
+      }
       if (!sessionId) return;
       setOptimisticMove(null);
       setIsSubmitting(false);
@@ -129,8 +130,7 @@ export default function GameContainer({
     });
     return () => {
       unsubError();
-      unsubDisconnect();
-      unsubReconnect();
+      unsubStatus();
     };
   }, [session?.id, session?.conversation_id, setSession, transitionToSession, onClearSession]);
 
@@ -143,7 +143,7 @@ export default function GameContainer({
     });
     const eventId = `${currentUserId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    if (wsService.isConnected) {
+    if (wsService.isConnected && wsService.supportsGameActions) {
       const sent = wsService.send({
         type: 'game.move',
         session_id: session.id,
@@ -220,7 +220,7 @@ export default function GameContainer({
 
   const handleRematch = async () => {
     if (!session || isSubmitting) return;
-    if (wsService.isConnected) {
+    if (wsService.isConnected && wsService.supportsGameActions) {
       const sent = wsService.send({ type: 'game.rematch', session_id: session.id });
       if (sent) return;
     }

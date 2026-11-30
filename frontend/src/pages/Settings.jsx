@@ -7,6 +7,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useCosmetics } from '../context/CosmeticsContext';
+import { prefetchGameUi } from '../utils/prefetch';
 
 const RewardsInventoryModal = lazy(() => import('../components/games/RewardsInventoryModal'));
 
@@ -330,6 +331,8 @@ export const Settings = () => {
         </div>
         <button
           type="button"
+          onMouseEnter={prefetchGameUi}
+          onPointerDown={prefetchGameUi}
           onClick={() => setIsRewardsOpen(true)}
           className="px-4 py-2.5 rounded-xl liquid-glass-send text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
         >

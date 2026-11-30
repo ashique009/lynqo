@@ -42,6 +42,11 @@ def is_user_online(user_id):
     return bool(isinstance(channels, set) and len(channels) > 0)
 
 
+MAX_CHAT_QUEUE = 64
+MAX_GAME_QUEUE = 16
+MAX_BG_TASKS = 32
+
+
 class ChatConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
         self.joined_groups = set()
@@ -50,8 +55,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         self._profile_id = None
         self._disconnected = False
         self._bg_tasks = set()
-        self._chat_queue = asyncio.Queue()
+        self._chat_queue = asyncio.Queue(maxsize=MAX_CHAT_QUEUE)
         self._chat_worker_task = None
+        self._game_queue = asyncio.Queue(maxsize=MAX_GAME_QUEUE)
+        self._game_worker_task = None
         self.user = await self.authenticate_connection()
         if not self.user:
             await self.close(code=4001)
@@ -79,15 +86,18 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         except Exception:
             pass
 
-    def _spawn_bg_task(self, coro):
-        """Run a handler asynchronously so receive_json never head-of-line blocks on DB/Redis."""
+    def _spawn_bg_task(self, coro, *, essential=False):
+        """Run a handler asynchronously with a strict per-connection ceiling."""
+        if not essential and len(self._bg_tasks) >= MAX_BG_TASKS:
+            coro.close()
+            return None
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
     async def _chat_worker(self):
-        """Process chat_message frames sequentially in arrival order without blocking gameplay or pings."""
+        """Process chat_message frames strictly FIFO without blocking gameplay or pings."""
         while True:
             item = await self._chat_queue.get()
             try:
@@ -99,18 +109,66 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             finally:
                 self._chat_queue.task_done()
 
+    async def _game_worker(self):
+        """Process game.* frames strictly FIFO without blocking chat messages or pings."""
+        while True:
+            item = await self._game_queue.get()
+            try:
+                if item is None:
+                    return
+                await self.handle_game_action(item)
+            except Exception:
+                pass
+            finally:
+                self._game_queue.task_done()
+
     def _enqueue_chat(self, data):
         if self._chat_worker_task is None or self._chat_worker_task.done():
-            self._chat_worker_task = self._spawn_bg_task(self._chat_worker())
-        self._chat_queue.put_nowait(data)
+            self._chat_worker_task = self._spawn_bg_task(self._chat_worker(), essential=True)
+        try:
+            self._chat_queue.put_nowait(data)
+        except asyncio.QueueFull:
+            self._spawn_bg_task(
+                self._safe_send_json({'type': 'error', 'message': 'Too many pending messages. Slow down.'}),
+                essential=True,
+            )
+
+    def _enqueue_game(self, data):
+        if self._game_worker_task is None or self._game_worker_task.done():
+            self._game_worker_task = self._spawn_bg_task(self._game_worker(), essential=True)
+        try:
+            self._game_queue.put_nowait(data)
+        except asyncio.QueueFull:
+            self._spawn_bg_task(
+                self._safe_send_json({'type': 'game.error', 'message': 'Too many pending game actions.'}),
+                essential=True,
+            )
 
     async def disconnect(self, close_code):
         self._disconnected = True
+        for q in (getattr(self, '_chat_queue', None), getattr(self, '_game_queue', None)):
+            if q is not None:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                        q.task_done()
+                    except Exception:
+                        break
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
         try:
-            if hasattr(self, '_chat_queue') and self._chat_queue is not None:
-                self._chat_queue.put_nowait(None)
+            pending = [t for t in getattr(self, '_bg_tasks', ()) if not t.done()]
+            if pending:
+                _, still_pending = await asyncio.wait(pending, timeout=2.0)
+                if still_pending:
+                    for t in still_pending:
+                        t.cancel()
+                    await asyncio.gather(*still_pending, return_exceptions=True)
         except Exception:
             pass
+        self._bg_tasks.clear()
         try:
             if hasattr(self, 'user') and self.user:
                 active_count = await database_sync_to_async(remove_user_channel)(self.user.id, self.channel_name)
@@ -143,7 +201,11 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 group_name = f"conv_{conv_id}"
                 await self.channel_layer.group_add(group_name, self.channel_name)
                 self.joined_groups.add(group_name)
-                await self._safe_send_json({'type': 'joined_conversation', 'conversation_id': conv_id})
+                await self._safe_send_json({
+                    'type': 'joined_conversation',
+                    'conversation_id': conv_id,
+                    'capabilities': ['game_actions'],
+                })
 
         elif msg_type == 'leave_conversation':
             conv_id = content.get('conversation_id')
@@ -166,7 +228,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             self._spawn_bg_task(self.handle_mark_seen(content))
 
         elif msg_type in ('game.move', 'game.rematch', 'game.abandon'):
-            self._spawn_bg_task(self.handle_game_action(content))
+            self._enqueue_game(content)
 
     async def handle_game_action(self, content):
         from games.models import GameSession
@@ -288,31 +350,37 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 'is_typing': is_typing,
                 'sender_channel': self.channel_name,
             }
-            await self.channel_layer.group_send(f"conv_{conv_id}", event)
+            tasks = [self.channel_layer.group_send(f"conv_{conv_id}", event)]
             if other_user_id:
-                await self.channel_layer.group_send(f"user_{other_user_id}", event)
+                tasks.append(self.channel_layer.group_send(f"user_{other_user_id}", event))
+            await asyncio.gather(*tasks)
 
     async def handle_mark_delivered(self, data):
         conv_id = data.get('conversation_id')
         raw_ids = data.get('message_ids') or ([data.get('message_id')] if data.get('message_id') else [])
-        authorized, _ = await self.get_conv_auth(conv_id)
+        authorized, cached_other_id = await self.get_conv_auth(conv_id)
         if authorized and raw_ids:
-            delivered_ids, other_user_id = await self.mark_messages_as_delivered(conv_id, raw_ids)
+            delivered_ids, other_user_id = await self.mark_messages_as_delivered(
+                conv_id, raw_ids, other_user_id=cached_other_id
+            )
             if delivered_ids:
                 event = {
                     'type': 'broadcast_messages_delivered',
                     'conversation_id': conv_id,
                     'message_ids': delivered_ids,
                 }
-                await self.channel_layer.group_send(f"conv_{conv_id}", event)
+                tasks = [self.channel_layer.group_send(f"conv_{conv_id}", event)]
                 if other_user_id:
-                    await self.channel_layer.group_send(f"user_{other_user_id}", event)
+                    tasks.append(self.channel_layer.group_send(f"user_{other_user_id}", event))
+                await asyncio.gather(*tasks)
 
     async def handle_mark_seen(self, data):
         conv_id = data.get('conversation_id')
-        authorized, _ = await self.get_conv_auth(conv_id)
+        authorized, cached_other_id = await self.get_conv_auth(conv_id)
         if authorized:
-            updated_count, other_user_id = await self.mark_messages_as_seen(conv_id)
+            updated_count, other_user_id = await self.mark_messages_as_seen(
+                conv_id, other_user_id=cached_other_id
+            )
             if updated_count > 0:
                 profile_id = await self.get_profile_id()
                 event = {
@@ -320,9 +388,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                     'conversation_id': conv_id,
                     'seen_by_profile_id': profile_id,
                 }
-                await self.channel_layer.group_send(f"conv_{conv_id}", event)
+                tasks = [self.channel_layer.group_send(f"conv_{conv_id}", event)]
                 if other_user_id:
-                    await self.channel_layer.group_send(f"user_{other_user_id}", event)
+                    tasks.append(self.channel_layer.group_send(f"user_{other_user_id}", event))
+                await asyncio.gather(*tasks)
 
     # Channel layer group handlers
     async def broadcast_new_message(self, event):
@@ -526,18 +595,17 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def broadcast_presence(self, is_online):
         contact_ids = await self.get_contact_ids()
+        if not contact_ids:
+            return
         profile_id = await self.get_profile_id()
         now_str = timezone.now().isoformat()
-        for cid in contact_ids:
-            await self.channel_layer.group_send(
-                f"user_{cid}",
-                {
-                    'type': 'user_presence_update',
-                    'profile_id': profile_id,
-                    'is_online': is_online,
-                    'last_seen': now_str,
-                }
-            )
+        payload = {
+            'type': 'user_presence_update',
+            'profile_id': profile_id,
+            'is_online': is_online,
+            'last_seen': now_str,
+        }
+        await asyncio.gather(*[self.channel_layer.group_send(f"user_{cid}", payload) for cid in contact_ids])
 
     async def get_conv_auth(self, conv_id):
         if not conv_id:
@@ -669,34 +737,36 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         return msg_data, is_new
 
     @database_sync_to_async
-    def mark_messages_as_delivered(self, conv_id, message_ids):
-        try:
-            conv = Conversation.objects.get(id=conv_id)
-        except (Conversation.DoesNotExist, ValueError):
-            return [], None
+    def mark_messages_as_delivered(self, conv_id, message_ids, other_user_id=None):
+        if other_user_id is None:
+            try:
+                conv = Conversation.objects.only('id', 'participant_1_id', 'participant_2_id').get(id=conv_id)
+                other_user_id = conv.participant_2_id if conv.participant_1_id == self.user.id else conv.participant_1_id
+            except (Conversation.DoesNotExist, ValueError):
+                return [], None
         qs = Message.objects.filter(
-            conversation=conv,
+            conversation_id=conv_id,
             id__in=message_ids,
             status='sent'
         ).exclude(sender=self.user)
         delivered_ids = list(qs.values_list('id', flat=True))
         if delivered_ids:
             qs.update(status='delivered')
-        other = conv.get_other_participant(self.user)
-        return delivered_ids, getattr(other, 'id', None)
+        return delivered_ids, other_user_id
 
     @database_sync_to_async
-    def mark_messages_as_seen(self, conv_id):
-        try:
-            conv = Conversation.objects.get(id=conv_id)
-        except (Conversation.DoesNotExist, ValueError):
-            return 0, None
+    def mark_messages_as_seen(self, conv_id, other_user_id=None):
+        if other_user_id is None:
+            try:
+                conv = Conversation.objects.only('id', 'participant_1_id', 'participant_2_id').get(id=conv_id)
+                other_user_id = conv.participant_2_id if conv.participant_1_id == self.user.id else conv.participant_1_id
+            except (Conversation.DoesNotExist, ValueError):
+                return 0, None
         count = Message.objects.filter(
-            conversation=conv,
+            conversation_id=conv_id,
             status__in=['sent', 'delivered']
         ).exclude(sender=self.user).update(status='seen', is_read=True)
-        other = conv.get_other_participant(self.user)
-        return count, getattr(other, 'id', None)
+        return count, other_user_id
 
     @database_sync_to_async
     def get_other_participant_id(self, conv_id):

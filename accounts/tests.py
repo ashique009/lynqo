@@ -411,8 +411,37 @@ class RealTimeMessagingTests(BaseTestCase):
 
 
 from channels.testing import WebsocketCommunicator
+from channels.layers import get_channel_layer, channel_layers
 from config.asgi import application
 from asgiref.sync import sync_to_async
+
+
+async def _reset_channel_layer_for_test():
+    """Clear Redis/InMemory channel layer pools & loop-bound locks between test event loops."""
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    try:
+        await layer.flush()
+    except Exception:
+        pass
+    for attr in ('_layers', 'pools', 'receive_buffer', 'receive_cleaners'):
+        val = getattr(layer, attr, None)
+        if hasattr(val, 'clear'):
+            val.clear()
+    clean_locks = getattr(layer, 'receive_clean_locks', None)
+    if clean_locks is not None:
+        if hasattr(clean_locks, 'locks'):
+            clean_locks.locks.clear()
+        if hasattr(clean_locks, 'wait_counts'):
+            clean_locks.wait_counts.clear()
+    for attr in ('receive_lock', 'receive_event_loop'):
+        if hasattr(layer, attr):
+            setattr(layer, attr, None)
+    if hasattr(layer, 'receive_count'):
+        layer.receive_count = 0
+    channel_layers.backends.clear()
+
 
 class WebSocketMessagingTests(TransactionTestCase):
     async def test_websocket_unauthenticated_rejected(self):
@@ -424,6 +453,10 @@ class WebSocketMessagingTests(TransactionTestCase):
 
     async def test_websocket_authenticated_and_messaging(self):
         """Websocket with valid session token connects, sends and receives real-time messages."""
+        from django.core.cache import cache
+        await sync_to_async(cache.clear)()
+        await _reset_channel_layer_for_test()
+
         # Create users synchronously
         @sync_to_async
         def setup_users():
@@ -450,50 +483,52 @@ class WebSocketMessagingTests(TransactionTestCase):
         conn2, _ = await comm2.connect()
         self.assertTrue(conn2)
 
-        async def receive_matching(comm, target_types):
-            while True:
-                msg = await comm.receive_json_from(timeout=3)
-                if msg.get('type') in target_types:
-                    return msg
+        try:
+            async def receive_matching(comm, target_types):
+                while True:
+                    msg = await comm.receive_json_from(timeout=3)
+                    if msg.get('type') in target_types:
+                        return msg
 
-        # Both join conversation room
-        await comm1.send_json_to({'type': 'join_conversation', 'conversation_id': conv_id})
-        res1 = await receive_matching(comm1, ['joined_conversation'])
-        self.assertEqual(res1['type'], 'joined_conversation')
+            # Both join conversation room
+            await comm1.send_json_to({'type': 'join_conversation', 'conversation_id': conv_id})
+            res1 = await receive_matching(comm1, ['joined_conversation'])
+            self.assertEqual(res1['type'], 'joined_conversation')
 
-        await comm2.send_json_to({'type': 'join_conversation', 'conversation_id': conv_id})
-        res2 = await receive_matching(comm2, ['joined_conversation'])
-        self.assertEqual(res2['type'], 'joined_conversation')
+            await comm2.send_json_to({'type': 'join_conversation', 'conversation_id': conv_id})
+            res2 = await receive_matching(comm2, ['joined_conversation'])
+            self.assertEqual(res2['type'], 'joined_conversation')
 
-        # User 1 sends message
-        await comm1.send_json_to({
-            'type': 'chat_message',
-            'conversation_id': conv_id,
-            'content': 'Real-time WebSocket Hello!',
-            'client_message_id': 'ws-msg-1'
-        })
+            # User 1 sends message
+            await comm1.send_json_to({
+                'type': 'chat_message',
+                'conversation_id': conv_id,
+                'content': 'Real-time WebSocket Hello!',
+                'client_message_id': 'ws-msg-1'
+            })
 
-        # User 2 receives broadcast
-        incoming = await receive_matching(comm2, ['new_message'])
-        self.assertEqual(incoming['type'], 'new_message')
-        self.assertEqual(incoming['message']['content'], 'Real-time WebSocket Hello!')
+            # User 2 receives broadcast
+            incoming = await receive_matching(comm2, ['new_message'])
+            self.assertEqual(incoming['type'], 'new_message')
+            self.assertEqual(incoming['message']['content'], 'Real-time WebSocket Hello!')
 
-        # User 1 receives ACK or broadcast
-        msg_ack = await receive_matching(comm1, ['new_message', 'message_ack'])
-        self.assertIn(msg_ack['type'], ['new_message', 'message_ack'])
+            # User 1 receives ACK or broadcast
+            msg_ack = await receive_matching(comm1, ['new_message', 'message_ack'])
+            self.assertIn(msg_ack['type'], ['new_message', 'message_ack'])
 
-        # User 1 sends typing indicator
-        await comm1.send_json_to({
-            'type': 'typing',
-            'conversation_id': conv_id,
-            'is_typing': True
-        })
-        typing_event = await receive_matching(comm2, ['typing_indicator'])
-        self.assertEqual(typing_event['type'], 'typing_indicator')
-        self.assertTrue(typing_event['is_typing'])
-
-        await comm1.disconnect()
-        await comm2.disconnect()
+            # User 1 sends typing indicator
+            await comm1.send_json_to({
+                'type': 'typing',
+                'conversation_id': conv_id,
+                'is_typing': True
+            })
+            typing_event = await receive_matching(comm2, ['typing_indicator'])
+            self.assertEqual(typing_event['type'], 'typing_indicator')
+            self.assertTrue(typing_event['is_typing'])
+        finally:
+            await comm1.disconnect()
+            await comm2.disconnect()
+            await _reset_channel_layer_for_test()
 
 
 class ChatReliabilityRegressionTests(BaseTestCase):
@@ -1948,69 +1983,81 @@ class Phase1ReliabilityAndQueryTests(TransactionTestCase):
         self.assertEqual(len(cached_ctx), 0)
 
         async def run_ws():
+            import asyncio
+            await _reset_channel_layer_for_test()
             comm_a1 = WebsocketCommunicator(application, f"/ws/chat/?token={sess_a.token}")
             comm_a2 = WebsocketCommunicator(application, f"/ws/chat/?token={sess_a.token}")
             comm_b = WebsocketCommunicator(application, f"/ws/chat/?token={sess_b.token}")
             comm_c = WebsocketCommunicator(application, f"/ws/chat/?token={sess_c.token}")
 
-            ok_a1, _ = await comm_a1.connect()
-            self.assertTrue(ok_a1)
-            ok_a2, _ = await comm_a2.connect()
-            ok_b, _ = await comm_b.connect()
-            ok_c, _ = await comm_c.connect()
-            self.assertTrue(ok_a2 and ok_b and ok_c)
+            try:
+                ok_a1, _ = await comm_a1.connect()
+                self.assertTrue(ok_a1)
+                ok_a2, _ = await comm_a2.connect()
+                ok_b, _ = await comm_b.connect()
+                ok_c, _ = await comm_c.connect()
+                self.assertTrue(ok_a2 and ok_b and ok_c)
 
-            # Drain initial presence_update frames
-            for comm in (comm_a1, comm_a2, comm_b, comm_c):
-                while not await comm.receive_nothing(timeout=0.05):
-                    await comm.receive_json_from()
+                # Wait briefly for Redis presence broadcasts then drain all initial frames cleanly
+                await asyncio.sleep(0.1)
+                for comm in (comm_a1, comm_a2, comm_b, comm_c):
+                    while not await comm.receive_nothing(timeout=0.05):
+                        await comm.receive_json_from()
 
-            # Join conv for Alice (tab 1) and Bob
-            await comm_a1.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
-            await comm_b.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
-            # Unauthorized user Charlie tries to join & type
-            await comm_c.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
-            await comm_c.send_json_to({'type': 'typing', 'conversation_id': self.conv.id, 'is_typing': True})
+                # Join conv for Alice (tab 1) and Bob
+                await comm_a1.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
+                await comm_b.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
+                # Unauthorized user Charlie tries to join & type
+                await comm_c.send_json_to({'type': 'join_conversation', 'conversation_id': self.conv.id})
+                await comm_c.send_json_to({'type': 'typing', 'conversation_id': self.conv.id, 'is_typing': True})
 
-            # Drain join ACKs
-            ack_a1 = await comm_a1.receive_json_from()
-            self.assertEqual(ack_a1['type'], 'joined_conversation')
-            ack_b = await comm_b.receive_json_from()
-            self.assertEqual(ack_b['type'], 'joined_conversation')
-            # Charlie must NOT receive joined_conversation
-            self.assertTrue(await comm_c.receive_nothing(timeout=0.05))
+                # Drain join ACKs (skipping any late presence_update from Redis)
+                async def recv_non_presence(c):
+                    for _ in range(5):
+                        msg = await c.receive_json_from(timeout=2)
+                        if msg.get('type') != 'presence_update':
+                            return msg
+                    return {}
 
-            # Alice sends message from tab 1
-            await comm_a1.send_json_to({
-                'type': 'chat_message',
-                'conversation_id': self.conv.id,
-                'content': 'Hello multi-device!',
-                'client_message_id': 'p1-ws-1',
-            })
+                ack_a1 = await recv_non_presence(comm_a1)
+                self.assertEqual(ack_a1['type'], 'joined_conversation')
+                ack_b = await recv_non_presence(comm_b)
+                self.assertEqual(ack_b['type'], 'joined_conversation')
+                # Charlie must NOT receive joined_conversation
+                self.assertTrue(await comm_c.receive_nothing(timeout=0.05))
 
-            # Bob should receive EXACTLY ONE new_message (plus 1 conversation_update)
-            bob_events = []
-            while not await comm_b.receive_nothing(timeout=0.1):
-                bob_events.append(await comm_b.receive_json_from())
-            bob_new_msgs = [e for e in bob_events if e.get('type') == 'new_message']
-            self.assertEqual(len(bob_new_msgs), 1)
-            self.assertEqual(bob_new_msgs[0]['message']['content'], 'Hello multi-device!')
+                # Alice sends message from tab 1
+                await comm_a1.send_json_to({
+                    'type': 'chat_message',
+                    'conversation_id': self.conv.id,
+                    'content': 'Hello multi-device!',
+                    'client_message_id': 'p1-ws-1',
+                })
 
-            # Alice's 2nd tab should also receive EXACTLY ONE new_message
-            a2_events = []
-            while not await comm_a2.receive_nothing(timeout=0.1):
-                a2_events.append(await comm_a2.receive_json_from())
-            a2_new_msgs = [e for e in a2_events if e.get('type') == 'new_message']
-            self.assertEqual(len(a2_new_msgs), 1)
+                # Bob should receive EXACTLY ONE new_message (plus 1 conversation_update)
+                bob_events = []
+                while not await comm_b.receive_nothing(timeout=0.1):
+                    bob_events.append(await comm_b.receive_json_from())
+                bob_new_msgs = [e for e in bob_events if e.get('type') == 'new_message']
+                self.assertEqual(len(bob_new_msgs), 1)
+                self.assertEqual(bob_new_msgs[0]['message']['content'], 'Hello multi-device!')
 
-            # Cached typing works without DB errors
-            await comm_a1.send_json_to({'type': 'typing', 'conversation_id': self.conv.id, 'is_typing': True})
-            typing_evt = await comm_b.receive_json_from()
-            self.assertEqual(typing_evt['type'], 'typing_indicator')
+                # Alice's 2nd tab should also receive EXACTLY ONE new_message
+                a2_events = []
+                while not await comm_a2.receive_nothing(timeout=0.1):
+                    a2_events.append(await comm_a2.receive_json_from())
+                a2_new_msgs = [e for e in a2_events if e.get('type') == 'new_message']
+                self.assertEqual(len(a2_new_msgs), 1)
 
-            await comm_a1.disconnect()
-            await comm_a2.disconnect()
-            await comm_b.disconnect()
-            await comm_c.disconnect()
+                # Cached typing works without DB errors
+                await comm_a1.send_json_to({'type': 'typing', 'conversation_id': self.conv.id, 'is_typing': True})
+                typing_evt = await comm_b.receive_json_from()
+                self.assertEqual(typing_evt['type'], 'typing_indicator')
+            finally:
+                await comm_a1.disconnect()
+                await comm_a2.disconnect()
+                await comm_b.disconnect()
+                await comm_c.disconnect()
+                await _reset_channel_layer_for_test()
 
         async_to_sync(run_ws)()

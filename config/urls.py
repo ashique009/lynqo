@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 from urllib.parse import urlparse
@@ -6,6 +7,37 @@ from django.urls import path, include, re_path
 from django.conf import settings
 from django.views.static import serve
 from django.http import JsonResponse, FileResponse
+
+logger = logging.getLogger('lynqo.health')
+
+
+def _is_authorized_staff(request):
+    """Verify staff/admin identity via session cookie, DRF Token, or active ProfileSession."""
+    user = getattr(request, 'user', None)
+    if user and getattr(user, 'is_authenticated', False) and getattr(user, 'is_staff', False):
+        return True
+    auth_header = request.META.get('HTTP_AUTHORIZATION', '')
+    if not auth_header:
+        return False
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2:
+        return False
+    scheme, token_key = parts[0].lower(), parts[1].strip()
+    if scheme == 'bearer':
+        try:
+            from accounts.models import ProfileSession
+            sess = ProfileSession.objects.select_related('user').filter(token=token_key, is_active=True).first()
+            return bool(sess and sess.user and sess.user.is_staff and not sess.user.is_banned)
+        except Exception:
+            return False
+    if scheme == 'token':
+        try:
+            from rest_framework.authtoken.models import Token
+            tok = Token.objects.select_related('user').filter(key=token_key).first()
+            return bool(tok and tok.user and tok.user.is_staff)
+        except Exception:
+            return False
+    return False
 
 
 def _describe_host(raw_host, raw_url=''):
@@ -83,19 +115,39 @@ def health_check(request):
 
     overall = db_ok
     status_code = 200 if overall else 503
+    db_loc = _describe_host(db_cfg.get('HOST', ''))
+    redis_loc = _describe_host('', getattr(settings, 'REDIS_URL', '') or '')
     channel_backend = settings.CHANNEL_LAYERS.get('default', {}).get('BACKEND', '').rsplit('.', 1)[-1]
-    return JsonResponse({
+
+    logger.info(
+        "health_check status=%s db=%s db_first_ms=%s db_ms=%s db_locality=%s cache=%s redis_ms=%s redis_locality=%s channel=%s",
+        'ok' if overall else 'degraded',
+        'connected' if db_ok else 'error',
+        db_first_ms,
+        db_ms,
+        db_loc.get('locality'),
+        'connected' if redis_ok else 'degraded',
+        redis_ms,
+        redis_loc.get('locality'),
+        channel_backend,
+    )
+
+    payload = {
         'status': 'ok' if overall else 'degraded',
         'app': 'LYNQO',
         'database': 'connected' if db_ok else 'error',
-        'db_first_ms': db_first_ms,
-        'db_ms': db_ms,
-        'db_location': _describe_host(db_cfg.get('HOST', '')),
         'cache': 'connected' if redis_ok else 'degraded',
-        'redis_ms': redis_ms,
-        'redis_location': _describe_host('', getattr(settings, 'REDIS_URL', '') or ''),
-        'channel_layer': channel_backend,
-    }, status=status_code)
+    }
+    if _is_authorized_staff(request):
+        payload.update({
+            'db_first_ms': db_first_ms,
+            'db_ms': db_ms,
+            'db_location': db_loc,
+            'redis_ms': redis_ms,
+            'redis_location': redis_loc,
+            'channel_layer': channel_backend,
+        })
+    return JsonResponse(payload, status=status_code)
 
 def serve_spa(request):
     index_path = settings.BASE_DIR / 'frontend' / 'dist' / 'index.html'

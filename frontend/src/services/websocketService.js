@@ -9,7 +9,12 @@ class WebSocketService {
     this.currentConvId = null;
     this.currentToken = null;
     this.isConnected = false;
+    this.serverCapabilities = new Set();
     this.messageQueue = [];
+  }
+
+  get supportsGameActions() {
+    return this.serverCapabilities.has('game_actions');
   }
 
   getWsUrl(token) {
@@ -99,6 +104,9 @@ class WebSocketService {
     this.ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
+        if (data?.type === 'joined_conversation') {
+          this.serverCapabilities = new Set(Array.isArray(data.capabilities) ? data.capabilities : []);
+        }
         this.emit(data.type, data);
       } catch (e) {
         console.error('Error parsing WS message:', e);
@@ -107,6 +115,8 @@ class WebSocketService {
 
     this.ws.onclose = (event) => {
       this.isConnected = false;
+      this.serverCapabilities.clear();
+      this.messageQueue = this.messageQueue.filter((item) => item?.type !== 'chat_message' && !String(item?.type || '').startsWith('game.'));
       this.stopHeartbeat();
       this.emit('connection_status', { isConnected: false, code: event.code });
 
@@ -254,6 +264,8 @@ class WebSocketService {
     }
     this.currentToken = null;
     this.isConnected = false;
+    this.serverCapabilities.clear();
+    this.messageQueue = [];
     this.currentConvId = null;
   }
 }

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Coins, X, Gift } from 'lucide-react';
+import { useCosmetics } from '../../context/CosmeticsContext';
 
 const FALLBACK_GIFTS = [
   { key: 'rose', name: 'Rose', cost: 5, emoji: '🌹' },
@@ -16,19 +17,22 @@ export default function GiftDrawer({
   isOpen,
   onClose,
   gifts,
-  balance = 0,
+  balance,
   onSendGift,
   onOpenGames,
 }) {
+  const { wallet, catalogs } = useCosmetics();
+  const resolvedGifts = gifts || catalogs?.gifts;
+  const resolvedBalance = balance ?? wallet?.balance ?? 0;
   const [sendingKey, setSendingKey] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!isOpen) return null;
 
-  const catalog = gifts && gifts.length > 0 ? gifts : FALLBACK_GIFTS;
+  const catalog = resolvedGifts && resolvedGifts.length > 0 ? resolvedGifts : FALLBACK_GIFTS;
 
   const handlePick = async (gift) => {
-    if (balance < gift.cost) {
+    if (resolvedBalance < gift.cost) {
       setErrorMsg(`You need ${gift.cost} coins for ${gift.name}. Play games with your partner to earn more!`);
       return;
     }
@@ -56,7 +60,7 @@ export default function GiftDrawer({
           <span className="text-xs font-semibold text-white">Send a Virtual Gift</span>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/25 text-amber-300 text-[11px] font-semibold">
             <Coins className="w-3 h-3" />
-            {balance}
+            {resolvedBalance}
           </span>
         </div>
         <button
@@ -89,7 +93,7 @@ export default function GiftDrawer({
 
       <div className="grid grid-cols-4 gap-2">
         {catalog.map((g) => {
-          const affordable = balance >= g.cost;
+          const affordable = resolvedBalance >= g.cost;
           const isSending = sendingKey === g.key;
           return (
             <button

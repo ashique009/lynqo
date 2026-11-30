@@ -128,11 +128,12 @@ client.interceptors.response.use(
       isAuthFailureResponse(status, data) &&
       !originalRequest?._retry
     ) {
+      cacheInvalidate();
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem('lynqo_token');
         localStorage.removeItem('lynqo_profile');
+        localStorage.removeItem('lynqo_cosmetic_prefs');
       }
-      cacheInvalidate();
       if (
         typeof window !== 'undefined' &&
         window.location.pathname !== '/' &&

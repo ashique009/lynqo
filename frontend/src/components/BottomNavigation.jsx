@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { MessageSquare, Search, Users, Settings } from 'lucide-react';
+import { prefetchRoute } from '../utils/prefetch';
 
 const NAV_ITEMS = [
   { name: 'Chats', path: '/dashboard', icon: MessageSquare },
@@ -317,6 +318,8 @@ export const BottomNavigation = () => {
               }}
               to={item.path}
               draggable={false}
+              onMouseEnter={() => prefetchRoute(item.path)}
+              onPointerDown={() => prefetchRoute(item.path)}
               onClick={(e) => {
                 if (suppressClickRef.current) {
                   e.preventDefault();

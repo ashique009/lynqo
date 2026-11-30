@@ -12,6 +12,7 @@ import { wsService } from '../services/websocketService';
 import { cacheGet, cacheSet } from '../utils/cache';
 import { mergeConversations } from '../utils/conversationUtils';
 import { getOptimizedImageUrl } from '../utils/imageUtils';
+import { prefetchRoute } from '../utils/prefetch';
 import Loader from '../components/Loader';
 
 export const HomeDashboard = () => {
@@ -53,7 +54,8 @@ export const HomeDashboard = () => {
             ? (fn) => window.requestIdleCallback(fn, { timeout: 1200 })
             : (fn) => setTimeout(fn, 350);
           schedulePrefetch(() => {
-            import('./Chat').catch(() => {});
+            prefetchRoute('/chat');
+            prefetchRoute('/settings');
             if (!cacheGet(`conv_msgs_${topConvId}`)) {
               chatService.getMessages(topConvId, { limit: 50, mark_read: false }).then((msgRes) => {
                 if (msgRes.success) {
@@ -300,6 +302,7 @@ export const HomeDashboard = () => {
               <div
                 key={conv.id}
                 onPointerDown={() => {
+                  prefetchRoute('/chat');
                   if (!cacheGet(`conv_msgs_${conv.id}`)) {
                     chatService.getMessages(conv.id, { limit: 50, mark_read: false }).then((msgRes) => {
                       if (msgRes.success) {

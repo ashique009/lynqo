@@ -1,5 +1,6 @@
 import React from 'react';
 import { Grid3X3, HeartHandshake, Type, Scissors, Brain, Trophy, X, Coins } from 'lucide-react';
+import { useCosmetics } from '../../context/CosmeticsContext';
 
 export const GAMES_META = [
   { key: 'tic_tac_toe', name: 'Tic Tac Toe', desc: 'Classic 3×3', icon: Grid3X3, color: 'from-violet-500/30 to-purple-500/20 text-violet-300' },
@@ -14,10 +15,12 @@ export default function GameSelectorPanel({
   onClose,
   onSelectGame,
   onOpenRewards,
-  coinBalance = 0,
+  coinBalance,
   hasActiveSession = false,
   isInviting = false,
 }) {
+  const { wallet } = useCosmetics();
+  const resolvedBalance = coinBalance ?? wallet?.balance ?? 0;
   if (!isOpen) return null;
 
   return (
@@ -33,7 +36,7 @@ export default function GameSelectorPanel({
           </span>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/25 text-amber-300 text-[11px] font-semibold">
             <Coins className="w-3 h-3" />
-            {coinBalance}
+            {resolvedBalance}
           </span>
         </div>
 
