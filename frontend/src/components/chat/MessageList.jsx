@@ -93,7 +93,7 @@ export const MessageList = React.memo(({
       onScroll={onScroll}
       style={{
         opacity: isLoading || messages.length === 0 || isPositionReady ? 1 : 0,
-        paddingBottom: `${Math.max(composerHeight + 16, 96)}px`,
+        paddingBottom: '16px',
       }}
       className="flex-grow rounded-t-[24px] z-10 px-3 sm:px-4 md:px-6 pt-4 overflow-y-auto overflow-x-hidden bg-transparent relative min-h-0 overscroll-contain"
     >

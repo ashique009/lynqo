@@ -22,6 +22,7 @@ const GAME_COMPONENTS = {
 export default function GameContainer({
   session,
   setSession,
+  obsoleteSessionIdsRef,
   currentUserId,
   token,
   reward,
@@ -59,12 +60,24 @@ export default function GameContainer({
     return () => clearInterval(id);
   }, [session, onClearSession]);
 
-  // Dedicated GameConsumer WebSocket when session is ACTIVE or COMPLETED (for rematch)
-  useEffect(() => {
-    if (!session || !token) return;
-    if (session.status !== 'ACTIVE' && session.status !== 'COMPLETED') return;
+  const transitionToSession = useCallback((nextSession, prevId) => {
+    if (!nextSession) return;
+    if (prevId && prevId !== nextSession.id) {
+      obsoleteSessionIdsRef?.current?.add(prevId);
+    }
+    setReward(null);
+    setIsSubmitting(false);
+    setSession(nextSession);
+  }, [obsoleteSessionIdsRef, setReward, setSession]);
 
-    const client = new GameWebSocketClient(session.id, token, {
+  const isLiveOrCompleted = session?.status === 'ACTIVE' || session?.status === 'COMPLETED';
+
+  // Dedicated GameConsumer WebSocket kept open seamlessly across ACTIVE -> COMPLETED -> rematch
+  useEffect(() => {
+    if (!session?.id || !isLiveOrCompleted || !token) return;
+    const activeSid = session.id;
+
+    const client = new GameWebSocketClient(activeSid, token, {
       onConnectionChange: (connected) => setWsConnected(connected),
       onMessage: (data) => {
         if (data.type === 'game.presence') {
@@ -74,14 +87,28 @@ export default function GameContainer({
           return;
         }
         if (data.type === 'game.error') {
+          setIsSubmitting(false);
           onToast?.(data.message || 'Invalid game action.', 'error');
           return;
         }
+        if (data.rematch_session) {
+          transitionToSession(data.rematch_session, activeSid);
+          return;
+        }
         if (data.session) {
+          if (obsoleteSessionIdsRef?.current?.has(data.session.id)) {
+            return;
+          }
           setSession((prev) => {
             if (!prev) return data.session;
-            // Ignore stale updates if version is older (unless it's a new rematch session)
-            if (prev.id === data.session.id && data.session.version < prev.version) {
+            if (prev.id !== data.session.id) {
+              // Ignore late events from an older session if we already moved to a newer one
+              if (prev.status === 'ACTIVE' && data.session.status === 'COMPLETED') {
+                return prev;
+              }
+              return data.session;
+            }
+            if (data.session.version < prev.version) {
               return prev;
             }
             return data.session;
@@ -99,8 +126,9 @@ export default function GameContainer({
     return () => {
       client.disconnect();
       wsClientRef.current = null;
+      setWsConnected(false);
     };
-  }, [session?.id, session?.status, token, currentUserId, setSession, setReward, onToast, onRefreshWallet]);
+  }, [session?.id, isLiveOrCompleted, token, currentUserId, obsoleteSessionIdsRef, transitionToSession, setSession, setReward, onToast, onRefreshWallet]);
 
   const handleMove = useCallback(async (payload) => {
     if (!session || isSubmitting) return;
@@ -176,12 +204,16 @@ export default function GameContainer({
   };
 
   const handleRematch = async () => {
+    if (!session || isSubmitting) return;
+    if (wsClientRef.current && wsConnected) {
+      const sent = wsClientRef.current.sendRematch();
+      if (sent) return;
+    }
     setIsSubmitting(true);
     try {
       const res = await gameService.requestRematch(session.id);
       if (res?.rematch_session) {
-        setReward(null);
-        setSession(res.rematch_session);
+        transitionToSession(res.rematch_session, session.id);
       } else if (res?.session) {
         setSession(res.session);
       }

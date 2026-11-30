@@ -149,14 +149,10 @@ class GameConsumer(AsyncJsonWebsocketConsumer):
                     self.session_id, self.user, emit=False
                 )
                 room_payload = await database_sync_to_async(build_game_room_payload)(
-                    'game.rematch', session
+                    'game.rematch', session, rematch_session=new_session
                 )
                 await self.channel_layer.group_send(self.room_group, room_payload)
                 if new_session:
-                    start_room = await database_sync_to_async(build_game_room_payload)(
-                        'game.start', new_session
-                    )
-                    await self.channel_layer.group_send(self.room_group, start_room)
                     chat_payloads = await database_sync_to_async(build_chat_game_payloads)(
                         'game.start', new_session
                     )
@@ -172,6 +168,8 @@ class GameConsumer(AsyncJsonWebsocketConsumer):
             return
         rewards_map = event.get('rewards_map') or {}
         reward = rewards_map.get(str(self.user.id))
+        rematch_sessions = event.get('rematch_sessions') or {}
+        rematch_session = rematch_sessions.get(str(self.user.id))
         payload = {
             'type': event.get('event', 'game.state'),
             'event': event.get('event', 'game.state'),
@@ -179,6 +177,8 @@ class GameConsumer(AsyncJsonWebsocketConsumer):
         }
         if reward is not None:
             payload['reward'] = reward
+        if rematch_session is not None:
+            payload['rematch_session'] = rematch_session
         await self.send_json(payload)
 
     async def game_presence(self, event):

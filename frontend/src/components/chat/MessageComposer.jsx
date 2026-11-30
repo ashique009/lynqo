@@ -165,8 +165,8 @@ export const MessageComposer = React.memo(({
 
   return (
     <>
-      {/* Floating Apple-inspired Liquid Glass Composer */}
-      <div ref={composerRef} className="absolute bottom-0 left-0 right-0 z-20 px-2.5 sm:px-4 pt-2 pb-safe pointer-events-none">
+      {/* Docked Apple-inspired Liquid Glass Composer (never overlaps messages) */}
+      <div ref={composerRef} className="relative shrink-0 z-20 px-2.5 sm:px-4 pt-1 pb-safe">
         <div className="pointer-events-auto">
           <ReplyPreview
             replyingTo={replyingTo}

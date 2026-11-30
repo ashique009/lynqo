@@ -28,18 +28,21 @@ def _serialize_for_both(session):
     }
 
 
-def build_game_room_payload(event_type, session, rewards_map=None):
-    per_user = _serialize_for_both(session)
-    return {
+def build_game_room_payload(event_type, session, rewards_map=None, rematch_session=None, per_user=None):
+    per_user = per_user or _serialize_for_both(session)
+    payload = {
         'type': 'game_room_update',
         'event': event_type,
         'per_user_sessions': per_user,
         'rewards_map': {str(k): v for k, v in (rewards_map or {}).items()},
     }
+    if rematch_session is not None:
+        payload['rematch_sessions'] = _serialize_for_both(rematch_session)
+    return payload
 
 
-def build_chat_game_payloads(event_type, session, extra=None):
-    per_user = _serialize_for_both(session)
+def build_chat_game_payloads(event_type, session, extra=None, per_user=None):
+    per_user = per_user or _serialize_for_both(session)
     out = []
     for uid in (session.initiator_id, session.opponent_id):
         payload = {
@@ -53,21 +56,27 @@ def build_chat_game_payloads(event_type, session, extra=None):
     return out
 
 
-def broadcast_chat_game_event(event_type, session, extra=None):
+def broadcast_chat_game_event(event_type, session, extra=None, per_user=None):
     channel_layer = get_channel_layer()
     if not channel_layer:
         return
-    for group_name, payload in build_chat_game_payloads(event_type, session, extra=extra):
+    for group_name, payload in build_chat_game_payloads(event_type, session, extra=extra, per_user=per_user):
         async_to_sync(channel_layer.group_send)(group_name, payload)
 
 
-def broadcast_game_room_event(event_type, session, rewards_map=None):
+def broadcast_game_room_event(event_type, session, rewards_map=None, rematch_session=None, per_user=None):
     channel_layer = get_channel_layer()
     if not channel_layer:
         return
     async_to_sync(channel_layer.group_send)(
         f"game_{session.id}",
-        build_game_room_payload(event_type, session, rewards_map=rewards_map),
+        build_game_room_payload(
+            event_type,
+            session,
+            rewards_map=rewards_map,
+            rematch_session=rematch_session,
+            per_user=per_user,
+        ),
     )
 
 
@@ -174,9 +183,9 @@ def accept_invitation(session_id, user):
         ])
 
     def _emit():
-        broadcast_chat_game_event('game.accept', session)
-        broadcast_chat_game_event('game.start', session)
-        broadcast_game_room_event('game.start', session)
+        per_user = _serialize_for_both(session)
+        broadcast_chat_game_event('game.start', session, per_user=per_user)
+        broadcast_game_room_event('game.start', session, per_user=per_user)
 
     transaction.on_commit(_emit)
     return session
@@ -292,7 +301,7 @@ def submit_move(session_id, user, payload, event_id=None, emit=True):
         except GameRuleError as exc:
             raise SessionError(str(exc), 400)
 
-        move_number = session.moves.count() + 1
+        move_number = session.version
         try:
             GameMove.objects.create(
                 session=session,
@@ -392,9 +401,9 @@ def request_rematch(session_id, user, emit=True):
         ).get(id=new_session.id)
         if emit:
             def _emit_rematch():
-                broadcast_game_room_event('game.rematch', session)
-                broadcast_game_room_event('game.start', new_session)
-                broadcast_chat_game_event('game.start', new_session)
+                new_per_user = _serialize_for_both(new_session)
+                broadcast_game_room_event('game.rematch', session, rematch_session=new_session)
+                broadcast_chat_game_event('game.start', new_session, per_user=new_per_user)
             transaction.on_commit(_emit_rematch)
     else:
         if emit:

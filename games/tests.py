@@ -2,7 +2,7 @@ import uuid
 from datetime import timedelta
 from asgiref.sync import async_to_sync
 from channels.testing import WebsocketCommunicator
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -332,3 +332,50 @@ class GamesAndRewardsTestCase(TransactionTestCase):
             await comm_b.disconnect()
 
         async_to_sync(run_ws)()
+
+    @override_settings(CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
+    def test_rematch_synchronizes_both_clients_over_websocket_across_5_cycles(self):
+        sid, _ = self._invite_and_accept('tic_tac_toe')
+
+        async def run_rematch_cycles():
+            current_sid = sid
+            for cycle in range(5):
+                comm_a = WebsocketCommunicator(application, f"/ws/game/{current_sid}/?token={self.sess_a.token}")
+                comm_b = WebsocketCommunicator(application, f"/ws/game/{current_sid}/?token={self.sess_b.token}")
+                ok_a, _ = await comm_a.connect()
+                ok_b, _ = await comm_b.connect()
+                self.assertTrue(ok_a and ok_b)
+
+                init_a = await comm_a.receive_json_from()
+                await comm_b.receive_json_from()
+                pres_a = await comm_a.receive_json_from()
+                self.assertEqual(pres_a['type'], 'game.presence')
+                first_turn = init_a['session']['current_turn_user_id']
+                first_comm, second_comm = (comm_a, comm_b) if first_turn == self.user_a.id else (comm_b, comm_a)
+
+                for idx, cell in enumerate([0, 3, 1, 4, 2]):
+                    mover = first_comm if idx % 2 == 0 else second_comm
+                    await mover.send_json_to({'type': 'game.move', 'event_id': f'c{cycle}-m{idx}', 'payload': {'cell': cell}})
+                    await comm_a.receive_json_from()
+                    await comm_b.receive_json_from()
+
+                await first_comm.send_json_to({'type': 'game.rematch'})
+                r1_a = await comm_a.receive_json_from()
+                r1_b = await comm_b.receive_json_from()
+                self.assertIsNone(r1_a.get('rematch_session'))
+                self.assertIsNone(r1_b.get('rematch_session'))
+
+                await second_comm.send_json_to({'type': 'game.rematch'})
+                r2_a = await comm_a.receive_json_from()
+                r2_b = await comm_b.receive_json_from()
+                self.assertIsNotNone(r2_a.get('rematch_session'))
+                self.assertIsNotNone(r2_b.get('rematch_session'))
+                self.assertEqual(r2_a['rematch_session']['id'], r2_b['rematch_session']['id'])
+                self.assertEqual(r2_a['rematch_session']['status'], 'ACTIVE')
+                self.assertNotEqual(r2_a['rematch_session']['id'], current_sid)
+                current_sid = r2_a['rematch_session']['id']
+
+                await comm_a.disconnect()
+                await comm_b.disconnect()
+
+        async_to_sync(run_rematch_cycles)()

@@ -45,6 +45,7 @@ export const Chat = () => {
   const [isInvitingGame, setIsInvitingGame] = useState(false);
   const [isGiftDrawerOpen, setIsGiftDrawerOpen] = useState(false);
   const [isRewardsOpen, setIsRewardsOpen] = useState(false);
+  const obsoleteGameIdsRef = useRef(new Set());
 
   const [conversation, setConversation] = useState(() => {
     return location.state?.conversation || cacheGet(`conv_detail_${conversationId}`) || null;
@@ -1282,6 +1283,7 @@ export const Chat = () => {
   // Restore active/pending game session on conversation load/refresh
   useEffect(() => {
     let active = true;
+    obsoleteGameIdsRef.current.clear();
     setGameSession(null);
     setGameReward(null);
     setIsGameMinimized(false);
@@ -1299,9 +1301,11 @@ export const Chat = () => {
     const handleGameWs = (data) => {
       const s = data?.session;
       if (!s || String(s.conversation_id) !== String(activeConvIdRef.current)) return;
+      if (obsoleteGameIdsRef.current.has(s.id)) return;
 
       if (data.type === 'game.decline' || data.type === 'game.cancel' || data.type === 'game.expired' || data.type === 'game.abandon') {
-        setGameSession(null);
+        obsoleteGameIdsRef.current.add(s.id);
+        setGameSession((prev) => (prev && prev.id !== s.id ? prev : null));
         setGameReward(null);
         if (data.type === 'game.decline') showToast('Game invitation declined.', 'info');
         if (data.type === 'game.abandon') showToast('Game session ended.', 'info');
@@ -1310,6 +1314,13 @@ export const Chat = () => {
 
       setGameSession((prev) => {
         if (prev && prev.id === s.id && s.version < prev.version) return prev;
+        if (prev && prev.id !== s.id) {
+          if (data.type === 'game.start') {
+            obsoleteGameIdsRef.current.add(prev.id);
+            return s;
+          }
+          if (prev.status === 'ACTIVE' && s.status === 'COMPLETED') return prev;
+        }
         return s;
       });
       if (data.type === 'game.invite' || data.type === 'game.start') {
@@ -1322,6 +1333,12 @@ export const Chat = () => {
         refreshWallet();
       }
     };
+
+    // Idle prefetch of GameSelectorPanel & GameContainer so opening games feels instant
+    const prefetchTimer = setTimeout(() => {
+      import('../components/games/GameSelectorPanel').catch(() => {});
+      import('../components/games/GameContainer').catch(() => {});
+    }, 1500);
 
     const unsubs = [
       wsService.on('game.invite', handleGameWs),
@@ -1336,6 +1353,7 @@ export const Chat = () => {
 
     return () => {
       active = false;
+      clearTimeout(prefetchTimer);
       unsubs.forEach((u) => u());
     };
   }, [conversationId, showToast, refreshWallet]);
@@ -1357,7 +1375,10 @@ export const Chat = () => {
   }, [conversationId, showToast]);
 
   const handleClearGameSession = useCallback(() => {
-    setGameSession(null);
+    setGameSession((prev) => {
+      if (prev?.id) obsoleteGameIdsRef.current.add(prev.id);
+      return null;
+    });
     setGameReward(null);
     setIsGameMinimized(false);
   }, []);
@@ -1420,6 +1441,7 @@ export const Chat = () => {
           <GameContainer
             session={gameSession}
             setSession={setGameSession}
+            obsoleteSessionIdsRef={obsoleteGameIdsRef}
             currentUserId={profile?.user_id}
             token={token}
             reward={gameReward}
