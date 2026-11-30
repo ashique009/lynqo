@@ -1,3 +1,4 @@
+import asyncio
 import time
 from urllib.parse import parse_qs
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
@@ -99,7 +100,6 @@ class GameConsumer(AsyncJsonWebsocketConsumer):
                     room_payload = await database_sync_to_async(build_game_room_payload)(
                         'game.complete', session, rewards_map=rewards_map
                     )
-                    await self.channel_layer.group_send(self.room_group, room_payload)
                     extra = {
                         uid: {'reward': rewards_map.get(uid)}
                         for uid in (session.initiator_id, session.opponent_id)
@@ -107,8 +107,10 @@ class GameConsumer(AsyncJsonWebsocketConsumer):
                     chat_payloads = await database_sync_to_async(build_chat_game_payloads)(
                         'game.complete', session, extra=extra
                     )
-                    for grp, p in chat_payloads:
-                        await self.channel_layer.group_send(grp, p)
+                    await asyncio.gather(
+                        self.channel_layer.group_send(self.room_group, room_payload),
+                        *[self.channel_layer.group_send(grp, p) for grp, p in chat_payloads],
+                    )
                 else:
                     room_payload = await database_sync_to_async(build_game_room_payload)(
                         'game.state', session

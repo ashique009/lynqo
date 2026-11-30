@@ -1,9 +1,11 @@
+import asyncio
 import json
 import time
 from collections import deque
 from urllib.parse import parse_qs
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.core.cache import cache
@@ -137,52 +139,49 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             await self.send_json({'type': 'error', 'message': error_reason})
             return
 
-        # Broadcast to conversation room
-        await self.channel_layer.group_send(
-            f"conv_{conv_id}",
-            {
-                'type': 'broadcast_new_message',
-                'message': msg_data,
-                'sender_channel': self.channel_name,
-            }
-        )
-
-        # Direct broadcast to recipient's personal group (guarantees real-time delivery even before conv group join)
+        # Broadcast to conversation room, recipient personal group, multi-device tabs, and ACK concurrently
+        tasks = [
+            self.channel_layer.group_send(
+                f"conv_{conv_id}",
+                {
+                    'type': 'broadcast_new_message',
+                    'message': msg_data,
+                    'sender_channel': self.channel_name,
+                }
+            ),
+            self.channel_layer.group_send(
+                f"user_{self.user.id}",
+                {
+                    'type': 'broadcast_new_message',
+                    'message': msg_data,
+                    'sender_channel': self.channel_name,
+                }
+            ),
+            self.send_json({
+                'type': 'message_ack',
+                'client_message_id': client_msg_id,
+                'message_id': msg_data['id'],
+                'status': msg_data['status'],
+                'created_at': msg_data['created_at'],
+            }),
+        ]
         if recipient_id:
-            await self.channel_layer.group_send(
+            tasks.append(self.channel_layer.group_send(
                 f"user_{recipient_id}",
                 {
                     'type': 'broadcast_new_message',
                     'message': msg_data,
                 }
-            )
-            await self.channel_layer.group_send(
+            ))
+            tasks.append(self.channel_layer.group_send(
                 f"user_{recipient_id}",
                 {
                     'type': 'broadcast_conversation_update',
                     'conversation_id': conv_id,
                     'message': msg_data,
                 }
-            )
-
-        # Multi-device broadcast to sender's other open tabs/sessions
-        await self.channel_layer.group_send(
-            f"user_{self.user.id}",
-            {
-                'type': 'broadcast_new_message',
-                'message': msg_data,
-                'sender_channel': self.channel_name,
-            }
-        )
-
-        # Send ACK to sender
-        await self.send_json({
-            'type': 'message_ack',
-            'client_message_id': client_msg_id,
-            'message_id': msg_data['id'],
-            'status': msg_data['status'],
-            'created_at': msg_data['created_at'],
-        })
+            ))
+        await asyncio.gather(*tasks)
 
     async def handle_typing(self, data):
         conv_id = data.get('conversation_id')
@@ -507,55 +506,70 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
     def process_and_save_chat_message(self, conv_id, content, client_msg_id, reply_to_id=None):
         """
         Unified authorization, deduplication, and persistence in a single DB transaction.
-        Eliminates redundant Conversation lookups and multiple round trips.
+        Uses cached conversation authorization and fast-path deduplication to minimize DB RTTs.
         """
-        try:
-            conv = Conversation.objects.select_related('participant_1', 'participant_2').get(id=conv_id)
-        except (Conversation.DoesNotExist, ValueError):
-            return None, None, False, "Conversation not found"
+        cached_auth = self._conv_participants.get(str(conv_id))
+        other_user_id = None
+        if cached_auth is not None and (time.monotonic() - cached_auth[2]) < 30.0:
+            if not cached_auth[0]:
+                return None, None, False, "Unauthorized: Not a participant in this conversation"
+            other_user_id = cached_auth[1]
+        else:
+            try:
+                conv = Conversation.objects.select_related('participant_1', 'participant_2').only(
+                    'id', 'participant_1_id', 'participant_2_id',
+                    'participant_1__is_banned', 'participant_2__is_banned'
+                ).get(id=conv_id)
+            except (Conversation.DoesNotExist, ValueError):
+                return None, None, False, "Conversation not found"
 
-        if conv.participant_1_id != self.user.id and conv.participant_2_id != self.user.id:
-            return None, None, False, "Unauthorized: Not a participant in this conversation"
+            if conv.participant_1_id != self.user.id and conv.participant_2_id != self.user.id:
+                return None, None, False, "Unauthorized: Not a participant in this conversation"
 
-        other_user = conv.get_other_participant(self.user)
-        if getattr(self.user, 'is_banned', False) or getattr(other_user, 'is_banned', False):
-            return None, None, False, "Account restricted."
+            other_user = conv.get_other_participant(self.user)
+            if getattr(self.user, 'is_banned', False) or getattr(other_user, 'is_banned', False):
+                return None, None, False, "Account restricted."
+            other_user_id = other_user.id
+            self._conv_participants[str(conv_id)] = (True, other_user_id, time.monotonic())
 
         reply_to_msg = None
         if reply_to_id:
             try:
                 reply_to_msg = Message.objects.select_related('sender', 'sender__profile').get(
                     id=reply_to_id,
-                    conversation=conv
+                    conversation_id=conv_id
                 )
             except Message.DoesNotExist:
                 return None, None, False, "Replied message not found in this conversation."
 
-        # Deduplication
+        # Fast-path deduplication: only query DB if client_msg_id was seen recently in cache
         if client_msg_id:
-            existing = Message.objects.select_related(
-                'sender', 'sender__profile', 'reply_to', 'reply_to__sender', 'reply_to__sender__profile'
-            ).filter(
-                conversation=conv,
-                sender=self.user,
-                client_message_id=client_msg_id
-            ).first()
-            if existing:
-                return self._format_message(existing), other_user.id, False, None
+            dedup_key = f"msg_dedup:{conv_id}:{self.user.id}:{client_msg_id}"
+            is_first_attempt = cache.add(dedup_key, 1, timeout=60)
+            if not is_first_attempt:
+                existing = Message.objects.select_related(
+                    'sender', 'sender__profile', 'reply_to', 'reply_to__sender', 'reply_to__sender__profile'
+                ).filter(
+                    conversation_id=conv_id,
+                    sender=self.user,
+                    client_message_id=client_msg_id
+                ).first()
+                if existing:
+                    return self._format_message(existing), other_user_id, False, None
 
         cosmetic_meta = cache.get(f"user_cosmetic_meta:{self.user.id}") or {}
-        msg = Message.objects.create(
-            conversation=conv,
-            sender=self.user,
-            content=content,
-            client_message_id=client_msg_id,
-            reply_to=reply_to_msg,
-            metadata=cosmetic_meta,
-            status='sent'
-        )
-        conv.updated_at = msg.created_at
-        conv.save(update_fields=['updated_at'])
-        return self._format_message(msg), other_user.id, True, None
+        with transaction.atomic():
+            msg = Message.objects.create(
+                conversation_id=conv_id,
+                sender=self.user,
+                content=content,
+                client_message_id=client_msg_id,
+                reply_to=reply_to_msg,
+                metadata=cosmetic_meta,
+                status='sent'
+            )
+            Conversation.objects.filter(id=conv_id).update(updated_at=msg.created_at)
+        return self._format_message(msg), other_user_id, True, None
 
     @database_sync_to_async
     def save_message(self, conv_id, content, client_msg_id, reply_to_id=None):
