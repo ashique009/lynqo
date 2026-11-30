@@ -11,10 +11,11 @@ class ProfilePublicSerializer(serializers.ModelSerializer):
     profile_picture = serializers.SerializerMethodField()
     is_online = serializers.SerializerMethodField()
     last_seen = serializers.SerializerMethodField()
+    equipped_badge = serializers.SerializerMethodField()
 
     class Meta:
         model = Profile
-        fields = ['profile_id', 'display_name', 'profile_picture', 'is_online', 'last_seen']
+        fields = ['profile_id', 'display_name', 'profile_picture', 'is_online', 'last_seen', 'equipped_badge']
 
     def get_profile_picture(self, obj):
         if obj.profile_picture:
@@ -33,8 +34,22 @@ class ProfilePublicSerializer(serializers.ModelSerializer):
     def get_last_seen(self, obj):
         return obj.user.last_seen.isoformat() if obj.user.last_seen else None
 
+    def get_equipped_badge(self, obj):
+        try:
+            from django.core.cache import cache
+            cached = cache.get(f"user_badge:{obj.user_id}")
+            if cached is not None:
+                return cached
+            prefs = getattr(obj.user, 'cosmetic_prefs', None)
+            badge = prefs.equipped_badge if prefs else ''
+            cache.set(f"user_badge:{obj.user_id}", badge, 3600)
+            return badge
+        except Exception:
+            return ''
+
 
 class ProfileDetailSerializer(serializers.ModelSerializer):
+    user_id = serializers.IntegerField(source='user.id', read_only=True)
     profile_id = serializers.CharField(read_only=True)
     display_name = serializers.CharField()
     profile_picture = serializers.SerializerMethodField()
@@ -44,7 +59,7 @@ class ProfileDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Profile
         fields = [
-            'profile_id', 'display_name', 'profile_picture',
+            'user_id', 'profile_id', 'display_name', 'profile_picture',
             'created_at', 'updated_at'
         ]
 
@@ -155,7 +170,7 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'client_message_id', 'conversation_id',
             'sender_profile_id', 'sender_display_name',
-            'content', 'message_type', 'audio_url', 'image_url', 'thumbnail_url',
+            'content', 'message_type', 'metadata', 'audio_url', 'image_url', 'thumbnail_url',
             'reply_to_id', 'reply_to_details',
             'image_width', 'image_height', 'duration_seconds',
             'file_size', 'audio_format',

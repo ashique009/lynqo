@@ -230,9 +230,24 @@ export const SwipeableMessageItem = React.memo(({
           )}
 
           <div className="relative min-w-0 max-w-full">
+            {message._playEffect && message.metadata?.effect && (
+              message.metadata.effect !== 'golden_glow' && (
+                <span className="msg-effect-badge" aria-hidden="true">
+                  {message.metadata.effect === 'floating_hearts' ? '💕' :
+                   message.metadata.effect === 'sparkles' ? '✨' :
+                   message.metadata.effect === 'confetti' ? '🎊' :
+                   message.metadata.effect === 'shooting_stars' ? '🌠' :
+                   message.metadata.effect === 'fire_effect' ? '🔥' : '✨'}
+                </span>
+              )
+            )}
             <div
               className={`min-w-0 max-w-full overflow-hidden px-4 py-2.5 text-[16px] leading-[22px] text-white relative transition-transform duration-150 active:scale-[0.985] ${bubbleShapeClass} ${
                 isMe ? 'liquid-glass-bubble-out' : 'liquid-glass-bubble-in'
+              } ${
+                !message.is_deleted && message.metadata?.bubble ? `chat-bubble-${message.metadata.bubble}` : ''
+              } ${
+                message._playEffect && message.metadata?.effect === 'golden_glow' ? 'msg-effect-golden_glow' : ''
               }`}
             >
           {/* Quoted Reply Preview Card (Click to Jump) */}
@@ -318,6 +333,25 @@ export const SwipeableMessageItem = React.memo(({
                 >
                   Save
                 </button>
+              </div>
+            </div>
+          ) : message.message_type === 'gift' ? (
+            <div className="flex items-center gap-3 py-1 px-1">
+              <span className="text-3xl leading-none select-none" aria-hidden="true">
+                {message.metadata?.gift_emoji || '🎁'}
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs uppercase tracking-wider text-amber-200 font-semibold">
+                  Virtual Gift
+                </div>
+                <div className="text-sm font-bold text-white">
+                  {message.metadata?.gift_name || message.content}
+                </div>
+                {message.metadata?.coin_cost && (
+                  <div className="text-[11px] text-white/75">
+                    {message.metadata.coin_cost} LYNQO Coins
+                  </div>
+                )}
               </div>
             </div>
           ) : message.message_type === 'voice' ? (

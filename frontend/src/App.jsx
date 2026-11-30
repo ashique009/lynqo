@@ -8,6 +8,7 @@ import {
 import { AuthProvider } from "./context/AuthContext";
 import { ToastProvider } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
+import { CosmeticsProvider } from "./context/CosmeticsContext";
 
 // Layouts & Route Guards
 import MainLayout from "./layouts/MainLayout";
@@ -41,7 +42,8 @@ function App() {
     <ThemeProvider>
       <ToastProvider>
         <AuthProvider>
-          <Router>
+          <CosmeticsProvider>
+            <Router>
             <Suspense fallback={<PageFallback />}>
               <Routes>
                 {/* Public Routes (Guests only; redirects logged-in sessions to /dashboard) */}
@@ -106,6 +108,7 @@ function App() {
               </Routes>
             </Suspense>
           </Router>
+          </CosmeticsProvider>
         </AuthProvider>
       </ToastProvider>
     </ThemeProvider>

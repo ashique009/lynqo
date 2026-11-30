@@ -55,6 +55,7 @@ INSTALLED_APPS = [
     'corsheaders',
     'cloudinary',
     'accounts',
+    'games',
 ]
 
 AUTH_USER_MODEL = "accounts.User"

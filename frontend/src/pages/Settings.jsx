@@ -1,15 +1,20 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, Suspense, lazy } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   User, Camera, Copy, Check, Eye, EyeOff, RefreshCw,
-  LogOut, ShieldAlert, KeyRound, Sparkles, CheckCircle2
+  LogOut, ShieldAlert, KeyRound, Sparkles, CheckCircle2, Trophy, Coins
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { useCosmetics } from '../context/CosmeticsContext';
+
+const RewardsInventoryModal = lazy(() => import('../components/games/RewardsInventoryModal'));
 
 export const Settings = () => {
   const { profile, updateProfile, regenerateRecoveryCode, logout, logoutAll } = useAuth();
   const { showToast } = useToast();
+  const { wallet } = useCosmetics();
+  const [isRewardsOpen, setIsRewardsOpen] = useState(false);
   const navigate = useNavigate();
 
   const [displayName, setDisplayName] = useState(profile?.display_name || '');
@@ -311,6 +316,37 @@ export const Settings = () => {
           </button>
         </div>
       </div>
+
+      {/* LYNQO Rewards & Cosmetics Card */}
+      <div className="glass-panel rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-base font-bold text-[#F1F5F9] flex items-center gap-2">
+            <Trophy className="w-4 h-4 text-amber-400" />
+            LYNQO Rewards & Cosmetics
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Balance: <strong className="text-amber-300">{wallet?.balance ?? 0} coins</strong> — unlock themes, message effects, chat bubbles & badges.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setIsRewardsOpen(true)}
+          className="px-4 py-2.5 rounded-xl liquid-glass-send text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+        >
+          <Coins className="w-4 h-4" />
+          <span>Open Rewards</span>
+        </button>
+      </div>
+
+      {isRewardsOpen && (
+        <Suspense fallback={null}>
+          <RewardsInventoryModal
+            isOpen={isRewardsOpen}
+            onClose={() => setIsRewardsOpen(false)}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* Confirm Regeneration Modal */}
       {showConfirmRegen && (

@@ -306,6 +306,15 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             'data': event.get('data'),
         })
 
+    async def broadcast_game_event(self, event):
+        payload = {
+            'type': event.get('event', 'game.state'),
+            'session': event.get('session'),
+        }
+        if 'reward' in event and event['reward'] is not None:
+            payload['reward'] = event['reward']
+        await self.send_json(payload)
+
     async def send_contacts_presence(self):
         contact_ids = await self.get_contact_ids()
         if not contact_ids:
@@ -534,12 +543,14 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             if existing:
                 return self._format_message(existing), other_user.id, False, None
 
+        cosmetic_meta = cache.get(f"user_cosmetic_meta:{self.user.id}") or {}
         msg = Message.objects.create(
             conversation=conv,
             sender=self.user,
             content=content,
             client_message_id=client_msg_id,
             reply_to=reply_to_msg,
+            metadata=cosmetic_meta,
             status='sent'
         )
         conv.updated_at = msg.created_at
@@ -602,6 +613,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             'sender_display_name': sender_profile.display_name if sender_profile else msg.sender.username,
             'content': msg.content,
             'message_type': getattr(msg, 'message_type', 'text'),
+            'metadata': getattr(msg, 'metadata', None) or {},
             'audio_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/audio/" if getattr(msg, 'message_type', 'text') == 'voice' else None,
             'image_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/" if getattr(msg, 'message_type', 'text') == 'image' else None,
             'thumbnail_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/?thumb=1" if getattr(msg, 'message_type', 'text') == 'image' else None,

@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense, lazy } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { Trash2, Copy, Edit2, Reply } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { useCosmetics } from '../context/CosmeticsContext';
 import { chatService } from '../services/chatService';
+import { gameService } from '../services/gameService';
 import { wsService } from '../services/websocketService';
 import { cacheGet, cacheSet } from '../utils/cache';
 import { mergeMessages } from '../utils/messageUtils';
@@ -17,6 +19,11 @@ import { MessageList } from '../components/chat/MessageList';
 import { ScrollToBottomButton } from '../components/chat/ScrollToBottomButton';
 import { MessageComposer } from '../components/chat/MessageComposer';
 
+const GameSelectorPanel = lazy(() => import('../components/games/GameSelectorPanel'));
+const GameContainer = lazy(() => import('../components/games/GameContainer'));
+const GiftDrawer = lazy(() => import('../components/games/GiftDrawer'));
+const RewardsInventoryModal = lazy(() => import('../components/games/RewardsInventoryModal'));
+
 const formatMessageTime = (isoString) => {
   if (!isoString) return '';
   return new Date(isoString).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -25,9 +32,19 @@ const formatMessageTime = (isoString) => {
 export const Chat = () => {
   const { conversationId } = useParams();
   const location = useLocation();
-  const { profile } = useAuth();
+  const { profile, token } = useAuth();
   const { showToast } = useToast();
+  const { wallet, preferences, catalogs, refreshWallet, updateBalance } = useCosmetics();
   const navigate = useNavigate();
+
+  // Isolated Gaming, Gifts & Rewards state (never triggers MessageList re-renders)
+  const [gameSession, setGameSession] = useState(null);
+  const [gameReward, setGameReward] = useState(null);
+  const [isGamePanelOpen, setIsGamePanelOpen] = useState(false);
+  const [isGameMinimized, setIsGameMinimized] = useState(false);
+  const [isInvitingGame, setIsInvitingGame] = useState(false);
+  const [isGiftDrawerOpen, setIsGiftDrawerOpen] = useState(false);
+  const [isRewardsOpen, setIsRewardsOpen] = useState(false);
 
   const [conversation, setConversation] = useState(() => {
     return location.state?.conversation || cacheGet(`conv_detail_${conversationId}`) || null;
@@ -420,7 +437,11 @@ export const Chat = () => {
     });
 
     const unsubMsg = wsService.on('new_message', (data) => {
-      const incomingMsg = data.message;
+      const rawMsg = data.message;
+      const incomingMsg =
+        preferences.effects_enabled && rawMsg?.metadata?.effect
+          ? { ...rawMsg, _playEffect: true }
+          : rawMsg;
       if (String(incomingMsg.conversation_id) === String(activeConvIdRef.current)) {
         setMessages((prev) => {
           const merged = mergeMessages(prev, [incomingMsg]);
@@ -1255,6 +1276,106 @@ export const Chat = () => {
   }, [sendImageFile, showToast]);
 
   const handleBack = useCallback(() => navigate('/dashboard'), [navigate]);
+  const handleToggleGamePanel = useCallback(() => setIsGamePanelOpen((prev) => !prev), []);
+  const handleOpenGifts = useCallback(() => setIsGiftDrawerOpen((prev) => !prev), []);
+
+  // Restore active/pending game session on conversation load/refresh
+  useEffect(() => {
+    let active = true;
+    setGameSession(null);
+    setGameReward(null);
+    setIsGameMinimized(false);
+    setIsGamePanelOpen(false);
+    setIsGiftDrawerOpen(false);
+
+    gameService.getActiveForConversation(conversationId)
+      .then((res) => {
+        if (active && res?.success && res.session) {
+          setGameSession(res.session);
+        }
+      })
+      .catch(() => {});
+
+    const handleGameWs = (data) => {
+      const s = data?.session;
+      if (!s || String(s.conversation_id) !== String(activeConvIdRef.current)) return;
+
+      if (data.type === 'game.decline' || data.type === 'game.cancel' || data.type === 'game.expired' || data.type === 'game.abandon') {
+        setGameSession(null);
+        setGameReward(null);
+        if (data.type === 'game.decline') showToast('Game invitation declined.', 'info');
+        if (data.type === 'game.abandon') showToast('Game session ended.', 'info');
+        return;
+      }
+
+      setGameSession((prev) => {
+        if (prev && prev.id === s.id && s.version < prev.version) return prev;
+        return s;
+      });
+      if (data.type === 'game.invite' || data.type === 'game.start') {
+        setIsGameMinimized(false);
+        setIsGamePanelOpen(false);
+        if (data.type === 'game.start') setGameReward(null);
+      }
+      if (data.reward) {
+        setGameReward(data.reward);
+        refreshWallet();
+      }
+    };
+
+    const unsubs = [
+      wsService.on('game.invite', handleGameWs),
+      wsService.on('game.accept', handleGameWs),
+      wsService.on('game.decline', handleGameWs),
+      wsService.on('game.cancel', handleGameWs),
+      wsService.on('game.start', handleGameWs),
+      wsService.on('game.complete', handleGameWs),
+      wsService.on('game.expired', handleGameWs),
+      wsService.on('game.abandon', handleGameWs),
+    ];
+
+    return () => {
+      active = false;
+      unsubs.forEach((u) => u());
+    };
+  }, [conversationId, showToast, refreshWallet]);
+
+  const handleSelectGame = useCallback(async (gameType) => {
+    setIsInvitingGame(true);
+    try {
+      const res = await gameService.invite(conversationId, gameType);
+      if (res?.session) {
+        setGameSession(res.session);
+        setIsGameMinimized(false);
+        setIsGamePanelOpen(false);
+      }
+    } catch (err) {
+      showToast(err?.message || 'Could not send game invitation.', 'error');
+    } finally {
+      setIsInvitingGame(false);
+    }
+  }, [conversationId, showToast]);
+
+  const handleClearGameSession = useCallback(() => {
+    setGameSession(null);
+    setGameReward(null);
+    setIsGameMinimized(false);
+  }, []);
+
+  const handleSendGift = useCallback(async (giftKey) => {
+    const idempotencyKey = `gift-${conversationId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const res = await gameService.sendGift(conversationId, giftKey, idempotencyKey);
+    if (res?.wallet) updateBalance(res.wallet);
+    if (res?.message) {
+      setMessages((prev) => {
+        const merged = mergeMessages(prev, [res.message]);
+        cacheSet(`conv_msgs_${conversationId}`, merged, 60);
+        return merged;
+      });
+      setTimeout(() => scrollToBottom('smooth'), 50);
+    }
+    showToast('Gift sent!', 'success');
+  }, [conversationId, updateBalance, scrollToBottom, showToast]);
   const handleScrollBottomClick = useCallback(() => {
     scrollToBottom('smooth');
     if (activeConvIdRef.current) {
@@ -1266,13 +1387,51 @@ export const Chat = () => {
   const otherUser = conversation?.other_participant;
 
   return (
-    <div className="flex flex-col h-full md:h-[calc(100dvh-8rem)] w-full max-w-4xl mx-auto md:rounded-3xl chat-liquid-bg md:border md:border-black/[0.06] dark:md:border-white/[0.1] shadow-xl overflow-hidden relative">
+    <div
+      data-chat-theme={preferences.equipped_theme || 'original'}
+      className="flex flex-col h-full md:h-[calc(100dvh-8rem)] w-full max-w-4xl mx-auto md:rounded-3xl chat-liquid-bg md:border md:border-black/[0.06] dark:md:border-white/[0.1] shadow-xl overflow-hidden relative"
+    >
       <ChatHeader
         otherUser={otherUser}
         otherUserTyping={otherUserTyping}
         isWsConnected={isWsConnected}
         onBack={handleBack}
+        onToggleGamePanel={handleToggleGamePanel}
+        isGamePanelOpen={isGamePanelOpen}
+        hasActiveGame={Boolean(gameSession)}
       />
+
+      {isGamePanelOpen && (
+        <Suspense fallback={null}>
+          <GameSelectorPanel
+            isOpen={isGamePanelOpen}
+            onClose={() => setIsGamePanelOpen(false)}
+            onSelectGame={handleSelectGame}
+            onOpenRewards={() => setIsRewardsOpen(true)}
+            coinBalance={wallet?.balance ?? 0}
+            hasActiveSession={Boolean(gameSession && gameSession.status !== 'COMPLETED')}
+            isInviting={isInvitingGame}
+          />
+        </Suspense>
+      )}
+
+      {gameSession && (
+        <Suspense fallback={null}>
+          <GameContainer
+            session={gameSession}
+            setSession={setGameSession}
+            currentUserId={profile?.user_id}
+            token={token}
+            reward={gameReward}
+            setReward={setGameReward}
+            isMinimized={isGameMinimized}
+            setIsMinimized={setIsGameMinimized}
+            onClearSession={handleClearGameSession}
+            onToast={showToast}
+            onRefreshWallet={refreshWallet}
+          />
+        </Suspense>
+      )}
 
       <MessageList
         chatContainerRef={chatContainerRef}
@@ -1312,6 +1471,19 @@ export const Chat = () => {
         bottomOffset={composerHeight + 12}
       />
 
+      {isGiftDrawerOpen && (
+        <Suspense fallback={null}>
+          <GiftDrawer
+            isOpen={isGiftDrawerOpen}
+            onClose={() => setIsGiftDrawerOpen(false)}
+            gifts={catalogs?.gifts}
+            balance={wallet?.balance ?? 0}
+            onSendGift={handleSendGift}
+            onOpenGames={() => setIsGamePanelOpen(true)}
+          />
+        </Suspense>
+      )}
+
       <MessageComposer
         conversationId={conversationId}
         currentProfileId={profile?.profile_id}
@@ -1321,6 +1493,7 @@ export const Chat = () => {
         onSendImage={sendImageFile}
         onSendVoice={handleSendVoiceMessage}
         onError={handleComposerError}
+        onOpenGifts={handleOpenGifts}
         messageInputRef={messageInputRef}
         composerRef={composerContainerRef}
       />
@@ -1443,6 +1616,16 @@ export const Chat = () => {
           message={viewerMessage}
           onClose={() => setViewerMessage(null)}
         />
+      )}
+
+      {isRewardsOpen && (
+        <Suspense fallback={null}>
+          <RewardsInventoryModal
+            isOpen={isRewardsOpen}
+            onClose={() => setIsRewardsOpen(false)}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Send, Mic, Lock, Trash2, Pause, Play, Image as ImageIcon, Camera, Plus
+  Send, Mic, Lock, Trash2, Pause, Play, Image as ImageIcon, Camera, Plus, Gift
 } from 'lucide-react';
 import { wsService } from '../../services/websocketService';
 import useVoiceRecorder from '../../hooks/useVoiceRecorder';
@@ -24,6 +24,7 @@ export const MessageComposer = React.memo(({
   onSendImage,
   onSendVoice,
   onError,
+  onOpenGifts,
   messageInputRef,
   composerRef,
 }) => {
@@ -297,7 +298,7 @@ export const MessageComposer = React.memo(({
                 <button
                   type="button"
                   onClick={() => setIsAttachMenuOpen((prev) => !prev)}
-                  className="liquid-glass-circle w-12 h-12 rounded-full flex items-center justify-center text-[#38323F] dark:text-[#F1F5F9] active:scale-90 transition-transform duration-150 ease-[cubic-bezier(0.32,0.72,0,1)] cursor-pointer"
+                  className="liquid-glass-circle w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center text-[#38323F] dark:text-[#F1F5F9] active:scale-90 transition-transform duration-150 ease-[cubic-bezier(0.32,0.72,0,1)] cursor-pointer"
                   title="Attach media"
                   aria-label="Attach media"
                 >
@@ -349,6 +350,18 @@ export const MessageComposer = React.memo(({
                 onChange={handleImageInputChange}
                 className="hidden"
               />
+
+              {onOpenGifts && (
+                <button
+                  type="button"
+                  onClick={onOpenGifts}
+                  className="liquid-glass-circle w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center text-[#F472B6] active:scale-90 transition-transform duration-150 cursor-pointer shrink-0"
+                  title="Send a gift"
+                  aria-label="Send a gift"
+                >
+                  <Gift className="w-5 h-5" />
+                </button>
+              )}
 
               {/* 50px+ Soft Translucent Liquid Glass Message Input */}
               <div className="liquid-glass-pill flex-grow min-w-0 min-h-[50px] rounded-[26px] flex items-center px-4 py-2">

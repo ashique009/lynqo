@@ -1,8 +1,18 @@
 import React from 'react';
-import { ChevronLeft, WifiOff } from 'lucide-react';
+import { ChevronLeft, WifiOff, Gamepad2 } from 'lucide-react';
 import { getOptimizedImageUrl } from '../../utils/imageUtils';
+import { BADGE_META } from '../../context/CosmeticsContext';
 
-export const ChatHeader = React.memo(({ otherUser, otherUserTyping, isWsConnected, onBack }) => {
+export const ChatHeader = React.memo(({
+  otherUser,
+  otherUserTyping,
+  isWsConnected,
+  onBack,
+  onToggleGamePanel,
+  isGamePanelOpen,
+  hasActiveGame,
+}) => {
+  const badge = otherUser?.equipped_badge ? BADGE_META[otherUser.equipped_badge] : null;
   return (
     <header className="bg-[#110B1E]/75 backdrop-blur-md px-3 sm:px-4 pt-safe pb-3 shrink-0 z-20 transition-colors border-b border-white/[0.08]">
       <div className="h-12 flex items-center justify-between gap-2 relative">
@@ -17,9 +27,14 @@ export const ChatHeader = React.memo(({ otherUser, otherUserTyping, isWsConnecte
         </button>
 
         {/* Center: Centered Username & Online Status */}
-        <div className="absolute inset-x-14 flex flex-col items-center justify-center text-center pointer-events-none">
-          <h3 className="font-semibold text-[17px] leading-tight text-white truncate max-w-[200px] sm:max-w-[280px]">
-            {otherUser?.display_name || 'Chat'}
+        <div className="absolute inset-x-16 flex flex-col items-center justify-center text-center pointer-events-none">
+          <h3 className="font-semibold text-[17px] leading-tight text-white truncate max-w-[180px] sm:max-w-[260px] inline-flex items-center justify-center gap-1">
+            <span className="truncate">{otherUser?.display_name || 'Chat'}</span>
+            {badge && (
+              <span title={badge.name} aria-label={badge.name} className="text-sm shrink-0">
+                {badge.emoji}
+              </span>
+            )}
           </h3>
           <div className="text-[12px] leading-tight text-[#A99BB8] flex items-center gap-1.5 mt-0.5">
             {otherUserTyping ? (
@@ -35,7 +50,7 @@ export const ChatHeader = React.memo(({ otherUser, otherUserTyping, isWsConnecte
           </div>
         </div>
 
-        {/* Right: Reconnect Indicator & Gradient Profile Avatar */}
+        {/* Right: Reconnect Indicator, Gamepad Toggle & Gradient Profile Avatar */}
         <div className="flex items-center gap-1.5 z-10">
           {!isWsConnected && (
             <div
@@ -47,7 +62,25 @@ export const ChatHeader = React.memo(({ otherUser, otherUserTyping, isWsConnecte
             </div>
           )}
 
-          <div className="relative w-11 h-11 rounded-full overflow-hidden bg-gradient-to-br from-[#8B68F6] to-[#EC6EB8] border border-white/25 shadow-[0_4px_14px_rgba(139,104,246,0.3)] shrink-0">
+          {onToggleGamePanel && (
+            <button
+              type="button"
+              onClick={onToggleGamePanel}
+              aria-label="Toggle games panel"
+              aria-expanded={Boolean(isGamePanelOpen)}
+              title="Play games & rewards"
+              className={`liquid-glass-circle w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-all active:scale-95 relative ${
+                isGamePanelOpen ? 'text-[#F472B6] border-[#F472B6]/50' : 'text-white'
+              }`}
+            >
+              <Gamepad2 className="w-5 h-5" />
+              {hasActiveGame && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-400" />
+              )}
+            </button>
+          )}
+
+          <div className="relative w-10 h-10 sm:w-11 sm:h-11 rounded-full overflow-hidden bg-gradient-to-br from-[#8B68F6] to-[#EC6EB8] border border-white/25 shadow-[0_4px_14px_rgba(139,104,246,0.3)] shrink-0">
             {otherUser?.profile_picture ? (
               <img
                 src={getOptimizedImageUrl(otherUser.profile_picture, { width: 88, height: 88 })}

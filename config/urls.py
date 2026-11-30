@@ -42,6 +42,7 @@ urlpatterns = [
     path('health/', health_check),
     path('api/health/', health_check),
     path('api/auth/', include('accounts.urls')),
+    path('api/games/', include('games.urls')),
     # Private media must be accessed through authenticated message endpoints.
     re_path(r'^assets/(?P<path>.*)$', serve, {'document_root': settings.BASE_DIR / 'frontend' / 'dist' / 'assets'}),
     re_path(r'^(?!api|admin|media|static|ws|health).*$', serve_spa),
