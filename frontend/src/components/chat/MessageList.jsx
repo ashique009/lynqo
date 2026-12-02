@@ -43,6 +43,7 @@ export const MessageList = React.memo(({
   loadingOlder,
   isLoading,
   isPositionReady = true,
+  retentionEnabled = false,
   messages,
   unreadBannerInfo,
   otherUser,
@@ -55,6 +56,8 @@ export const MessageList = React.memo(({
   handleCancelEdit,
   handleRetry,
   handleRetryImage,
+  handleRetryVideo,
+  handleCancelVideoUpload,
   setViewerMessage,
   formatMessageTime,
   onThreeDotClick,
@@ -114,6 +117,13 @@ export const MessageList = React.memo(({
         </div>
       ) : (
         <>
+          {retentionEnabled && (
+            <div className="flex justify-center mb-3 px-2">
+              <span className="px-3.5 py-1 rounded-full bg-[#241B35]/65 border border-white/10 text-[11px] text-[#C4B8D4]/90 text-center">
+                Messages and media disappear after 48 hours. Download anything you want to keep.
+              </span>
+            </div>
+          )}
           {hiddenCount > 0 && (
             <div className="flex justify-center my-2">
               <button
@@ -181,6 +191,8 @@ export const MessageList = React.memo(({
                 handleCancelEdit={handleCancelEdit}
                 handleRetry={handleRetry}
                 handleRetryImage={handleRetryImage}
+                handleRetryVideo={handleRetryVideo}
+                handleCancelVideoUpload={handleCancelVideoUpload}
                 setViewerMessage={setViewerMessage}
                 formatMessageTime={formatMessageTime}
                 onThreeDotClick={onThreeDotClick}

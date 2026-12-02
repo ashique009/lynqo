@@ -100,3 +100,70 @@ export const mergeMessages = (existingMessages = [], incomingMessages = []) => {
     return String(a.client_message_id || a.id).localeCompare(String(b.client_message_id || b.id));
   });
 };
+
+export const MESSAGE_RETENTION_MS = 48 * 60 * 60 * 1000;
+
+export const filterUnexpiredMessages = (messages = [], nowMs = Date.now()) => {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const cutoff = nowMs - MESSAGE_RETENTION_MS;
+  return messages.filter((m) => {
+    if (!m) return false;
+    if (String(m.id || '').startsWith('temp-') || m.status === 'sending' || m.status === 'failed') {
+      return true;
+    }
+    if (!m.created_at) return true;
+    const ts = Date.parse(m.created_at);
+    if (Number.isNaN(ts)) return true;
+    return ts > cutoff;
+  });
+};
+
+export const markIncomingMessagesRead = (messages = [], currentProfileId = null) => {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  let changed = false;
+  const updated = messages.map((m) => {
+    const isIncoming = currentProfileId
+      ? m.sender_profile_id !== currentProfileId
+      : false;
+    if (isIncoming && (!m.is_read || m.status !== 'seen')) {
+      changed = true;
+      return { ...m, is_read: true, status: 'seen' };
+    }
+    return m;
+  });
+  return changed ? updated : messages;
+};
+
+export const resolveInitialUnreadInfo = ({ msgRes, combinedMsgs = [], currentProfileId = null }) => {
+  const hasBackendMetadata = msgRes && typeof msgRes.unread_count === 'number';
+  if (hasBackendMetadata) {
+    if (msgRes.unread_count === 0) {
+      return {
+        firstUnreadId: null,
+        unreadCount: 0,
+        reconciledMsgs: markIncomingMessagesRead(combinedMsgs, currentProfileId),
+      };
+    }
+    return {
+      firstUnreadId: msgRes.first_unread_id || null,
+      unreadCount: msgRes.unread_count,
+      reconciledMsgs: combinedMsgs,
+    };
+  }
+
+  // Fallback only when backend metadata is absent (e.g. legacy mock/offline)
+  const firstLocalUnread = combinedMsgs.find(
+    (m) => m.sender_profile_id !== currentProfileId && m.status !== 'seen' && !m.is_read
+  );
+  if (!firstLocalUnread) {
+    return { firstUnreadId: null, unreadCount: 0, reconciledMsgs: combinedMsgs };
+  }
+  const unreadCount = combinedMsgs.filter(
+    (m) => m.sender_profile_id !== currentProfileId && m.status !== 'seen' && !m.is_read
+  ).length;
+  return {
+    firstUnreadId: firstLocalUnread.id,
+    unreadCount,
+    reconciledMsgs: combinedMsgs,
+  };
+};

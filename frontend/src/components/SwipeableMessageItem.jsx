@@ -1,9 +1,11 @@
-import React, { useRef, useEffect, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback, Suspense, lazy } from 'react';
 import {
   MoreVertical, Check, CheckCheck, Clock, AlertCircle, Ban, CornerUpLeft, Reply
 } from 'lucide-react';
 import { VoiceMessage } from './VoiceMessage';
 import { ChatImageMessage } from './ChatImageMessage';
+
+const ChatVideoMessage = lazy(() => import('./ChatVideoMessage'));
 
 const SWIPE_THRESHOLD = 38; // px offset to trigger reply
 const MAX_SWIPE_OFFSET = 60; // px maximum visual resistance
@@ -21,6 +23,8 @@ export const SwipeableMessageItem = React.memo(({
   handleCancelEdit,
   handleRetry,
   handleRetryImage,
+  handleRetryVideo,
+  handleCancelVideoUpload,
   setViewerMessage,
   formatMessageTime,
   onThreeDotClick,
@@ -277,6 +281,8 @@ export const SwipeableMessageItem = React.memo(({
                     message.reply_to_details.content ||
                     (message.reply_to_details.message_type === 'image'
                       ? '📷 Photo'
+                      : message.reply_to_details.message_type === 'video'
+                      ? `🎥 Video ${message.reply_to_details.duration_seconds ? `(${message.reply_to_details.duration_seconds}s)` : ''}`
                       : message.reply_to_details.message_type === 'voice'
                       ? `🎤 Voice message ${message.reply_to_details.duration_seconds ? `(${message.reply_to_details.duration_seconds}s)` : ''}`
                       : 'Message')
@@ -379,6 +385,16 @@ export const SwipeableMessageItem = React.memo(({
               onImageClick={setViewerMessage}
               onRetry={handleRetryImage}
             />
+          ) : message.message_type === 'video' ? (
+            <Suspense fallback={<div className="w-[240px] sm:w-[272px] h-[140px] rounded-[18px] bg-black/30 animate-pulse" />}>
+              <ChatVideoMessage
+                message={message}
+                isMe={isMe}
+                optimizeOffscreen={optimizeOffscreen}
+                onRetry={handleRetryVideo}
+                onCancelUpload={handleCancelVideoUpload}
+              />
+            </Suspense>
           ) : (
             <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{message.content}</p>
           )}

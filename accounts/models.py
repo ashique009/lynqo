@@ -153,6 +153,17 @@ class Conversation(models.Model):
         return self.participant_1
 
 
+MESSAGE_RETENTION_HOURS = 48
+
+
+def is_retention_filtering_enabled():
+    return bool(getattr(settings, 'MESSAGE_RETENTION_FILTER_ENABLED', False))
+
+
+def get_message_retention_cutoff():
+    return timezone.now() - timedelta(hours=MESSAGE_RETENTION_HOURS)
+
+
 class Message(models.Model):
     STATUS_CHOICES = (
         ('sending', 'Sending'),
@@ -166,7 +177,11 @@ class Message(models.Model):
     reply_to = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='replies')
     client_message_id = models.CharField(max_length=64, blank=True, null=True, db_index=True)
     content = models.TextField(blank=True, default='')
-    message_type = models.CharField(max_length=10, choices=(('text', 'Text'), ('voice', 'Voice'), ('image', 'Image'), ('gift', 'Gift')), default='text')
+    message_type = models.CharField(
+        max_length=10,
+        choices=(('text', 'Text'), ('voice', 'Voice'), ('image', 'Image'), ('video', 'Video'), ('gift', 'Gift')),
+        default='text',
+    )
     metadata = models.JSONField(default=dict, blank=True)
     audio_file = models.FileField(upload_to='voice_messages/', blank=True, null=True)
     audio_storage_id = models.CharField(max_length=255, blank=True, null=True)
@@ -177,6 +192,13 @@ class Message(models.Model):
     image_thumbnail_id = models.CharField(max_length=255, blank=True, null=True)
     image_width = models.PositiveIntegerField(blank=True, null=True)
     image_height = models.PositiveIntegerField(blank=True, null=True)
+    video_file = models.FileField(upload_to='chat_videos/', blank=True, null=True)
+    video_thumbnail = models.ImageField(upload_to='chat_video_thumbnails/', blank=True, null=True)
+    video_storage_id = models.CharField(max_length=255, blank=True, null=True)
+    video_thumbnail_id = models.CharField(max_length=255, blank=True, null=True)
+    video_format = models.CharField(max_length=32, blank=True, null=True)
+    video_width = models.PositiveIntegerField(blank=True, null=True)
+    video_height = models.PositiveIntegerField(blank=True, null=True)
     file_size = models.PositiveIntegerField(blank=True, null=True)
     duration_seconds = models.PositiveIntegerField(blank=True, null=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='sent', db_index=True)
@@ -196,6 +218,14 @@ class Message(models.Model):
             models.Index(fields=['conversation', 'status']),
             models.Index(fields=['conversation', 'is_read']),
         ]
+
+    def is_expired(self, cutoff=None):
+        if cutoff is None and not is_retention_filtering_enabled():
+            return False
+        if not self.created_at:
+            return False
+        limit = cutoff or get_message_retention_cutoff()
+        return self.created_at <= limit
 
     def __str__(self):
         return f"{self.sender.username}: {self.content[:30] if self.content else '[media]'}"
@@ -251,3 +281,20 @@ class EmailOTP(models.Model):
 
     def is_valid(self):
         return not self.is_used and timezone.now() < self.expires_at
+
+
+class PendingMediaUpload(models.Model):
+    """Tracks signed direct-to-Cloudinary uploads so abandoned uploads can be cleaned up."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='pending_media_uploads')
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='pending_media_uploads')
+    video_public_id = models.CharField(max_length=255, unique=True)
+    thumb_public_id = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['created_at']),
+        ]
+
+    def __str__(self):
+        return f"PendingMediaUpload({self.video_public_id})"

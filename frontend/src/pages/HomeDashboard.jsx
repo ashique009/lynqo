@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import {
   MessageSquare, UserPlus, Users, Search, Copy, Check,
-  Plus, ChevronRight, Mic, ImageIcon
+  Plus, ChevronRight, Mic, ImageIcon, Video
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -11,6 +11,7 @@ import { connectService } from '../services/connectService';
 import { wsService } from '../services/websocketService';
 import { cacheGet, cacheSet } from '../utils/cache';
 import { mergeConversations } from '../utils/conversationUtils';
+import { filterUnexpiredMessages, MESSAGE_RETENTION_MS } from '../utils/messageUtils';
 import { getOptimizedImageUrl } from '../utils/imageUtils';
 import { prefetchRoute } from '../utils/prefetch';
 import Loader from '../components/Loader';
@@ -20,7 +21,23 @@ export const HomeDashboard = () => {
   const { showToast } = useToast();
   const navigate = useNavigate();
 
-  const [conversations, setConversations] = useState(() => cacheGet('dashboard_conversations') || []);
+  const sanitizeConversationsForRetention = (convs = []) => {
+    if (!cacheGet('retention_enabled')) return convs;
+    const cutoff = Date.now() - MESSAGE_RETENTION_MS;
+    return convs.map((c) => {
+      if (c?.last_message?.created_at) {
+        const ts = Date.parse(c.last_message.created_at);
+        if (!Number.isNaN(ts) && ts <= cutoff) {
+          return { ...c, last_message: null, unread_count: 0 };
+        }
+      }
+      return c;
+    });
+  };
+
+  const [conversations, setConversations] = useState(() =>
+    sanitizeConversationsForRetention(cacheGet('dashboard_conversations') || [])
+  );
   const [pendingRequestsCount, setPendingRequestsCount] = useState(() => cacheGet('dashboard_pending_count') || 0);
   const [search, setSearch] = useState('');
   const [isLoading, setIsLoading] = useState(() => !cacheGet('dashboard_conversations'));
@@ -41,6 +58,9 @@ export const HomeDashboard = () => {
     try {
       const convRes = await chatService.getConversations();
       if (convRes.success) {
+        if (typeof convRes.retention_enabled === 'boolean') {
+          cacheSet('retention_enabled', convRes.retention_enabled, 300);
+        }
         const convList = convRes.conversations || [];
         setConversations((prev) => {
           const merged = mergeConversations(prev, convList);
@@ -59,7 +79,7 @@ export const HomeDashboard = () => {
             if (!cacheGet(`conv_msgs_${topConvId}`)) {
               chatService.getMessages(topConvId, { limit: 50, mark_read: false }).then((msgRes) => {
                 if (msgRes.success) {
-                  cacheSet(`conv_msgs_${topConvId}`, msgRes.messages || [], 60);
+                  cacheSet(`conv_msgs_${topConvId}`, filterUnexpiredMessages(msgRes.messages || []), 60);
                 }
               }).catch(() => {});
             }
@@ -130,11 +150,16 @@ export const HomeDashboard = () => {
       setIsWsConnected(Boolean(data?.isConnected));
     });
 
+    const unsubExpired = wsService.on('messages_expired', () => {
+      loadData(true);
+    });
+
     return () => {
       unsubConv();
       unsubPresence();
       unsubConn();
       unsubStatus();
+      unsubExpired();
     };
   }, []);
 
@@ -362,6 +387,11 @@ export const HomeDashboard = () => {
                           <span className="inline-flex items-center gap-1.5 text-[#E88CC8] font-medium">
                             <ImageIcon className="w-4 h-4 shrink-0" />
                             <span>Photo</span>
+                          </span>
+                        ) : conv.last_message.message_type === 'video' ? (
+                          <span className="inline-flex items-center gap-1.5 text-[#E88CC8] font-medium">
+                            <Video className="w-4 h-4 shrink-0" />
+                            <span>Video {conv.last_message.duration_seconds ? `(${conv.last_message.duration_seconds}s)` : ''}</span>
                           </span>
                         ) : (
                           conv.last_message.content || 'No messages yet'

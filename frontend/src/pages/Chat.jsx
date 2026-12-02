@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense, lazy } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { Trash2, Copy, Edit2, Reply } from 'lucide-react';
+import { Trash2, Copy, Edit2, Reply, Download } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useCosmeticsPrefs, DEFAULT_CATALOGS } from '../context/CosmeticsContext';
@@ -10,9 +10,16 @@ import { wsService } from '../services/websocketService';
 import { cacheGet, cacheSet, getCacheUserScope } from '../utils/cache';
 import { idbEnqueueOutbox, idbGetOutbox, idbRemoveOutbox } from '../utils/localDb';
 import { prefetchGameUi, prefetchGiftDrawer } from '../utils/prefetch';
-import { mergeMessages } from '../utils/messageUtils';
+import {
+  mergeMessages,
+  filterUnexpiredMessages,
+  markIncomingMessagesRead,
+  resolveInitialUnreadInfo,
+} from '../utils/messageUtils';
 import { audioPlayerManager } from '../utils/audioPlayerManager';
 import { compressImageFile } from '../utils/imageUtils';
+import { validateVideoFile, extractVideoMetadataAndThumbnail } from '../utils/videoUtils';
+import { downloadMessageMedia } from '../utils/mediaDownload';
 import { markBusy } from '../utils/busyTracker';
 import ImageViewerModal from '../components/ImageViewerModal';
 import Modal from '../components/Modal';
@@ -62,20 +69,35 @@ export const Chat = () => {
   const [conversation, setConversation] = useState(() => {
     return location.state?.conversation || cacheGet(`conv_detail_${conversationId}`) || null;
   });
-  const [messages, setMessages] = useState(() => cacheGet(`conv_msgs_${conversationId}`) || []);
+  const [retentionEnabled, setRetentionEnabled] = useState(() => Boolean(cacheGet('retention_enabled')));
+  const retentionEnabledRef = useRef(retentionEnabled);
+  retentionEnabledRef.current = retentionEnabled;
+
+  const applyRetentionFilter = useCallback(
+    (list) => (retentionEnabledRef.current ? filterUnexpiredMessages(list) : list),
+    []
+  );
+
+  const [messages, setMessages] = useState(() => {
+    const cached = cacheGet(`conv_msgs_${conversationId}`) || [];
+    return cacheGet('retention_enabled') ? filterUnexpiredMessages(cached) : cached;
+  });
   const [isLoading, setIsLoading] = useState(() => {
-    const cached = cacheGet(`conv_msgs_${conversationId}`);
-    return !cached || cached.length === 0;
+    const cached = cacheGet(`conv_msgs_${conversationId}`) || [];
+    const effective = cacheGet('retention_enabled') ? filterUnexpiredMessages(cached) : cached;
+    return effective.length === 0;
   });
   const [otherUserTyping, setOtherUserTyping] = useState(false);
   const [hasMore, setHasMore] = useState(false);
+  const [hasMoreNewer, setHasMoreNewer] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
   const [isWsConnected, setIsWsConnected] = useState(wsService.isConnected);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [newMessagesCount, setNewMessagesCount] = useState(0);
   const [unreadBannerInfo, setUnreadBannerInfo] = useState(() => {
-    const cached = cacheGet(`conv_msgs_${conversationId}`);
-    if (!cached || cached.length === 0) return null;
+    const cached = filterUnexpiredMessages(cacheGet(`conv_msgs_${conversationId}`) || []);
+    if (cached.length === 0) return null;
     const firstUnread = cached.find(
       (m) => m.sender_profile_id !== profile?.profile_id && m.status !== 'seen' && !m.is_read
     );
@@ -108,6 +130,8 @@ export const Chat = () => {
   const otherTypingTimeoutRef = useRef(null);
   const isNearBottomRef = useRef(true);
   const pendingImageFilesRef = useRef(new Map());
+  const pendingVideoUploadsRef = useRef(new Map());
+  const activeVideoUploadsCountRef = useRef(0);
   const pendingAckCleanersRef = useRef(new Map());
   const pendingInitialScrollRef = useRef(null);
 
@@ -154,8 +178,57 @@ export const Chat = () => {
   editingTextRef.current = editingText;
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
+  const hasMoreNewerRef = useRef(hasMoreNewer);
+  hasMoreNewerRef.current = hasMoreNewer;
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
+  const loadingNewerRef = useRef(loadingNewer);
+  loadingNewerRef.current = loadingNewer;
+
+  const markConversationAsRead = useCallback((targetConvId = activeConvIdRef.current) => {
+    if (!targetConvId) return;
+    const sentViaWs = wsService.markSeen(targetConvId);
+    if (!sentViaWs) {
+      chatService.markRead(targetConvId).catch(() => {});
+    }
+
+    const myProfileId = profileRef.current?.profile_id;
+    setMessages((prev) => {
+      const reconciled = markIncomingMessagesRead(prev, myProfileId);
+      if (reconciled !== prev) {
+        cacheSet(`conv_msgs_${targetConvId}`, reconciled, 60);
+      }
+      return reconciled;
+    });
+
+    const cachedMsgs = cacheGet(`conv_msgs_${targetConvId}`);
+    if (Array.isArray(cachedMsgs) && cachedMsgs.length > 0) {
+      const reconciledCache = markIncomingMessagesRead(cachedMsgs, myProfileId);
+      if (reconciledCache !== cachedMsgs) {
+        cacheSet(`conv_msgs_${targetConvId}`, reconciledCache, 60);
+      }
+    }
+
+    const cachedConvs = cacheGet('dashboard_conversations');
+    if (Array.isArray(cachedConvs)) {
+      let convChanged = false;
+      const updatedConvs = cachedConvs.map((c) => {
+        if (String(c.id) === String(targetConvId) && (c.unread_count || 0) > 0) {
+          convChanged = true;
+          return { ...c, unread_count: 0 };
+        }
+        return c;
+      });
+      if (convChanged) {
+        cacheSet('dashboard_conversations', updatedConvs, 120);
+      }
+    }
+
+    const cachedDetail = cacheGet(`conv_detail_${targetConvId}`);
+    if (cachedDetail && (cachedDetail.unread_count || 0) > 0) {
+      cacheSet(`conv_detail_${targetConvId}`, { ...cachedDetail, unread_count: 0 }, 120);
+    }
+  }, []);
 
   const forceRefreshWallet = useCallback(() => refreshWallet({ force: true }), [refreshWallet]);
 
@@ -214,7 +287,7 @@ export const Chat = () => {
     }
 
     requestAnimationFrame(() => {
-      if (isNearBottomRef.current && chatContainerRef.current) {
+      if (pending.type === 'bottom' && isNearBottomRef.current && chatContainerRef.current) {
         chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
       }
     });
@@ -224,11 +297,12 @@ export const Chat = () => {
 
     if (
       pending.markSeenOnReady &&
+      pending.hasUnread &&
       (typeof document === 'undefined' || document.visibilityState === 'visible')
     ) {
-      wsService.markSeen(pending.convId);
+      markConversationAsRead(pending.convId);
     }
-  }, [messages, isLoading, unreadBannerInfo]);
+  }, [messages, isLoading, unreadBannerInfo, markConversationAsRead]);
 
   // Preserve bottom position when mobile keyboard opens while near bottom
   useEffect(() => {
@@ -255,31 +329,48 @@ export const Chat = () => {
     try {
       const res = await chatService.getMessages(targetId, { since_id: latestId, mark_read: false });
       if (res.success && res.messages?.length > 0 && activeConvIdRef.current === targetId) {
+        const incomingList = filterUnexpiredMessages(res.messages);
         setMessages((prev) => {
           if (activeConvIdRef.current !== targetId) return prev;
-          const merged = mergeMessages(prev, res.messages);
+          const merged = filterUnexpiredMessages(mergeMessages(prev, incomingList));
           cacheSet(`conv_msgs_${targetId}`, merged, 60);
           return merged;
         });
+
+        const incomingFromOther = incomingList.filter(
+          (m) => m.sender_profile_id !== profileRef.current?.profile_id
+        );
+        if (incomingFromOther.length > 0) {
+          wsService.markDelivered(targetId, incomingFromOther.map((m) => m.id));
+        }
+
         if (isNearBottomRef.current) {
           setTimeout(() => scrollToBottom('smooth'), 50);
-          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-            wsService.markSeen(targetId);
+          if (
+            incomingFromOther.length > 0 &&
+            (typeof document === 'undefined' || document.visibilityState === 'visible')
+          ) {
+            markConversationAsRead(targetId);
           }
         } else {
-          const incomingCount = res.messages.filter(
-            (m) => m.sender_profile_id !== profileRef.current?.profile_id && !m.is_read && m.status !== 'seen'
-          ).length;
-          if (incomingCount > 0) {
-            setNewMessagesCount((c) => c + incomingCount);
+          const unreadIncoming = incomingFromOther.filter(
+            (m) => !m.is_read && m.status !== 'seen'
+          );
+          if (unreadIncoming.length > 0) {
+            setNewMessagesCount((c) => c + unreadIncoming.length);
             setShowScrollBottom(true);
+            setUnreadBannerInfo((prev) =>
+              prev
+                ? { ...prev, count: prev.count + unreadIncoming.length }
+                : { firstUnreadId: unreadIncoming[0].id, count: unreadIncoming.length }
+            );
           }
         }
       }
     } catch (e) {
       console.warn('Sync missed messages failed:', e);
     }
-  }, [scrollToBottom]);
+  }, [scrollToBottom, markConversationAsRead]);
 
   // Rehydrate & flush offline/interrupted text messages cleanly in FIFO order without silent loss
   const outboxFlushingRef = useRef(false);
@@ -358,7 +449,8 @@ export const Chat = () => {
 
     const passedConv = location.state?.conversation;
     const cachedConv = passedConv || cacheGet(`conv_detail_${currentId}`);
-    const cachedMsgs = cacheGet(`conv_msgs_${currentId}`);
+    const rawCachedMsgs = cacheGet(`conv_msgs_${currentId}`);
+    const cachedMsgs = filterUnexpiredMessages(rawCachedMsgs || []);
     if (cachedConv) {
       setConversation(cachedConv);
       cacheSet(`conv_detail_${currentId}`, cachedConv, 120);
@@ -366,10 +458,11 @@ export const Chat = () => {
       setConversation(null);
     }
 
-    const hasCachedMsgs = Boolean(cachedMsgs && cachedMsgs.length > 0);
+    const hasCachedMsgs = cachedMsgs.length > 0;
     const initialMessages = hasCachedMsgs ? cachedMsgs : [];
     setMessages(initialMessages);
     setIsLoading(!hasCachedMsgs);
+    setHasMoreNewer(false);
     if (!hasCachedMsgs) {
       setIsPositionReady(false);
     }
@@ -388,9 +481,20 @@ export const Chat = () => {
           (m) => m.sender_profile_id !== profileRef.current?.profile_id && m.status !== 'seen' && !m.is_read
         ).length;
         setUnreadBannerInfo({ firstUnreadId: cachedUnread.id, count: cachedUnreadCount });
-        pendingInitialScrollRef.current = { type: 'unread', id: cachedUnread.id, convId: currentId, markSeenOnReady: false };
+        pendingInitialScrollRef.current = {
+          type: 'unread',
+          id: cachedUnread.id,
+          convId: currentId,
+          markSeenOnReady: false,
+          hasUnread: true,
+        };
       } else {
-        pendingInitialScrollRef.current = { type: 'bottom', convId: currentId, markSeenOnReady: false };
+        pendingInitialScrollRef.current = {
+          type: 'bottom',
+          convId: currentId,
+          markSeenOnReady: false,
+          hasUnread: false,
+        };
       }
     }
 
@@ -398,22 +502,23 @@ export const Chat = () => {
 
     let initialPositionResolved = false;
 
-    const scheduleInitialPosition = (firstUnreadId) => {
+    const scheduleInitialPosition = (firstUnreadId, hasUnread = false) => {
       if (initialPositionResolved) return;
       initialPositionResolved = true;
       pendingInitialScrollRef.current = firstUnreadId
-        ? { type: 'unread', id: firstUnreadId, convId: currentId, markSeenOnReady: true }
-        : { type: 'bottom', convId: currentId, markSeenOnReady: true };
+        ? { type: 'unread', id: firstUnreadId, convId: currentId, markSeenOnReady: true, hasUnread }
+        : { type: 'bottom', convId: currentId, markSeenOnReady: true, hasUnread };
     };
 
     const loadInitialData = async () => {
       let resolvedFirstUnreadId = null;
+      let resolvedHasUnread = false;
       try {
         const cachedConvData = location.state?.conversation || cacheGet(`conv_detail_${currentId}`);
-        const latestCachedMsgs = cacheGet(`conv_msgs_${currentId}`);
+        const latestCachedMsgs = filterUnexpiredMessages(cacheGet(`conv_msgs_${currentId}`) || []);
 
         let msgPromise;
-        if (latestCachedMsgs && latestCachedMsgs.length > 0) {
+        if (latestCachedMsgs.length > 0) {
           const realMsgs = latestCachedMsgs.filter((m) => m.id && !String(m.id).startsWith('temp-'));
           const latestId = realMsgs.length > 0 ? Math.max(...realMsgs.map((m) => Number(m.id))) : null;
           if (latestId && isFinite(latestId)) {
@@ -439,30 +544,24 @@ export const Chat = () => {
           setConversation(convRes.conversation);
           cacheSet(`conv_detail_${currentId}`, convRes.conversation, 120);
         }
-        if (msgRes.success) {
-          let msgs = msgRes.messages || [];
-          let firstUnreadId = msgRes.first_unread_id || null;
-          let unreadCount = msgRes.unread_count || 0;
-
-          // Fallback: check merged messages if backend metadata was absent
-          let combinedMsgs = mergeMessages(messagesRef.current || [], msgs);
-          if (!firstUnreadId && combinedMsgs.length > 0) {
-            const firstLocalUnread = combinedMsgs.find(
-              (m) =>
-                m.sender_profile_id !== profileRef.current?.profile_id &&
-                m.status !== 'seen' &&
-                !m.is_read
-            );
-            if (firstLocalUnread) {
-              firstUnreadId = firstLocalUnread.id;
-              unreadCount = combinedMsgs.filter(
-                (m) =>
-                  m.sender_profile_id !== profileRef.current?.profile_id &&
-                  m.status !== 'seen' &&
-                  !m.is_read
-              ).length;
-            }
-          }
+    if (msgRes.success) {
+      if (typeof msgRes.retention_enabled === 'boolean') {
+        retentionEnabledRef.current = msgRes.retention_enabled;
+        setRetentionEnabled(msgRes.retention_enabled);
+        cacheSet('retention_enabled', msgRes.retention_enabled, 300);
+      }
+      const msgs = applyRetentionFilter(msgRes.messages || []);
+      let combinedMsgs = applyRetentionFilter(mergeMessages(messagesRef.current || [], msgs));
+          const {
+            firstUnreadId,
+            unreadCount,
+            reconciledMsgs,
+          } = resolveInitialUnreadInfo({
+            msgRes,
+            combinedMsgs,
+            currentProfileId: profileRef.current?.profile_id,
+          });
+          combinedMsgs = reconciledMsgs;
 
           // If first unread message is outside the loaded page (>50 unread), load around_id
           if (firstUnreadId && !combinedMsgs.some((m) => m.id === firstUnreadId)) {
@@ -473,13 +572,15 @@ export const Chat = () => {
             });
             if (!isCurrent || activeConvIdRef.current !== currentId) return;
             if (aroundRes.success && aroundRes.messages?.length > 0) {
-              combinedMsgs = aroundRes.messages;
+              combinedMsgs = filterUnexpiredMessages(aroundRes.messages);
               if (aroundRes.has_more !== undefined) {
                 setHasMore(aroundRes.has_more);
               }
+              setHasMoreNewer(Boolean(aroundRes.has_more_newer));
             }
           } else if (msgRes.has_more !== undefined) {
             setHasMore(msgRes.has_more);
+            setHasMoreNewer(false);
           }
 
           if (combinedMsgs.length > 0) {
@@ -492,10 +593,14 @@ export const Chat = () => {
             if (incomingUndelivered.length > 0) {
               wsService.markDelivered(currentId, incomingUndelivered.map((m) => m.id));
             }
+          } else if (hasCachedMsgs) {
+            setMessages([]);
+            cacheSet(`conv_msgs_${currentId}`, [], 60);
           }
 
           if (firstUnreadId && unreadCount > 0) {
             resolvedFirstUnreadId = firstUnreadId;
+            resolvedHasUnread = true;
             setUnreadBannerInfo({ firstUnreadId, count: unreadCount });
           } else {
             setUnreadBannerInfo(null);
@@ -507,7 +612,7 @@ export const Chat = () => {
       } finally {
         if (isCurrent && activeConvIdRef.current === currentId) {
           setIsLoading(false);
-          scheduleInitialPosition(resolvedFirstUnreadId);
+          scheduleInitialPosition(resolvedFirstUnreadId, resolvedHasUnread);
         }
       }
     };
@@ -576,7 +681,7 @@ export const Chat = () => {
         if (incomingMsg.sender_profile_id !== profileRef.current?.profile_id) {
           wsService.markDelivered(activeConvIdRef.current, [incomingMsg.id]);
           if (isNearBottomRef.current && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
-            wsService.markSeen(activeConvIdRef.current);
+            markConversationAsRead(activeConvIdRef.current);
           }
         }
 
@@ -586,6 +691,9 @@ export const Chat = () => {
           setShowScrollBottom(true);
           if (incomingMsg.sender_profile_id !== profileRef.current?.profile_id) {
             setNewMessagesCount((c) => c + 1);
+            setUnreadBannerInfo((prev) =>
+              prev ? { ...prev, count: prev.count + 1 } : { firstUnreadId: incomingMsg.id, count: 1 }
+            );
           }
         }
       }
@@ -612,7 +720,7 @@ export const Chat = () => {
         if (incomingMsg.sender_profile_id !== profileRef.current?.profile_id) {
           wsService.markDelivered(activeConvIdRef.current, [incomingMsg.id]);
           if (isNearBottomRef.current && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
-            wsService.markSeen(activeConvIdRef.current);
+            markConversationAsRead(activeConvIdRef.current);
           }
         }
 
@@ -622,6 +730,9 @@ export const Chat = () => {
           setShowScrollBottom(true);
           if (incomingMsg.sender_profile_id !== profileRef.current?.profile_id) {
             setNewMessagesCount((c) => c + 1);
+            setUnreadBannerInfo((prev) =>
+              prev ? { ...prev, count: prev.count + 1 } : { firstUnreadId: incomingMsg.id, count: 1 }
+            );
           }
         }
       }
@@ -758,6 +869,26 @@ export const Chat = () => {
       }
     });
 
+    const unsubExpired = wsService.on('messages_expired', (data) => {
+      if (String(data.conversation_id) === String(activeConvIdRef.current)) {
+        const expiredIds = new Set(data.expired_message_ids || []);
+        const expiredBeforeMs = data.expired_before ? Date.parse(data.expired_before) : null;
+        setMessages((prev) => {
+          const filtered = filterUnexpiredMessages(
+            prev.filter((m) => {
+              if (expiredIds.has(m.id)) return false;
+              if (expiredBeforeMs && m.created_at && Date.parse(m.created_at) <= expiredBeforeMs) {
+                return false;
+              }
+              return true;
+            })
+          );
+          cacheSet(`conv_msgs_${activeConvIdRef.current}`, filtered, 60);
+          return filtered;
+        });
+      }
+    });
+
     const unsubGiftOk = wsService.on('gift.confirmed', (data) => {
       const entry = data?.idempotency_key ? giftCallbacksRef.current.get(data.idempotency_key) : null;
       if (entry) {
@@ -786,6 +917,7 @@ export const Chat = () => {
       unsubPresence();
       unsubEdit();
       unsubDelete();
+      unsubExpired();
       unsubGiftOk();
       unsubGiftErr();
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
@@ -793,7 +925,23 @@ export const Chat = () => {
       if (otherTypingTimeoutRef.current) clearTimeout(otherTypingTimeoutRef.current);
       if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     };
-  }, [conversationId, scrollToBottom, syncMissedMessages, flushOutbox, showToast]);
+  }, [conversationId, scrollToBottom, syncMissedMessages, flushOutbox, markConversationAsRead, showToast]);
+
+  // Periodic 60s client-side expiry sweep for open conversations when retention is enabled
+  useEffect(() => {
+    if (!retentionEnabled) return undefined;
+    const timer = setInterval(() => {
+      setMessages((prev) => {
+        const filtered = filterUnexpiredMessages(prev);
+        if (filtered.length !== prev.length) {
+          cacheSet(`conv_msgs_${activeConvIdRef.current}`, filtered, 60);
+          return filtered;
+        }
+        return prev;
+      });
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [retentionEnabled]);
 
   // Close menu on click outside, scroll, Escape
   useEffect(() => {
@@ -1096,17 +1244,59 @@ export const Chat = () => {
     }
   }, []);
 
+  const loadNewerMessages = useCallback(async () => {
+    if (!hasMoreNewerRef.current || loadingNewerRef.current) return;
+    const currentMsgs = messagesRef.current;
+    const realMsgs = currentMsgs.filter((m) => m.id && !String(m.id).startsWith('temp-'));
+    if (realMsgs.length === 0) return;
+
+    const targetId = activeConvIdRef.current;
+    const newestMsg = realMsgs[realMsgs.length - 1];
+    setLoadingNewer(true);
+
+    try {
+      const res = await chatService.getMessages(targetId, {
+        since_id: newestMsg.id,
+        limit: 40,
+        direction: 'asc',
+        mark_read: false,
+      });
+      if (res.success && activeConvIdRef.current === targetId) {
+        const incoming = filterUnexpiredMessages(res.messages || []);
+        setMessages((prev) => {
+          if (activeConvIdRef.current !== targetId) return prev;
+          const merged = filterUnexpiredMessages(mergeMessages(prev, incoming));
+          cacheSet(`conv_msgs_${targetId}`, merged, 60);
+          return merged;
+        });
+        setHasMoreNewer(Boolean(res.has_more_newer));
+        if (!res.has_more_newer) {
+          markConversationAsRead(targetId);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load newer messages:', err);
+    } finally {
+      if (activeConvIdRef.current === targetId) {
+        setLoadingNewer(false);
+      }
+    }
+  }, [markConversationAsRead]);
+
   const handleScroll = useCallback((e) => {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
     const fromBottom = scrollHeight - scrollTop - clientHeight;
     const nowNearBottom = fromBottom < 100;
     isNearBottomRef.current = nowNearBottom;
-    setShowScrollBottom(fromBottom >= 150);
+    setShowScrollBottom(fromBottom >= 150 || hasMoreNewerRef.current);
 
     if (nowNearBottom) {
+      if (hasMoreNewerRef.current && !loadingNewerRef.current) {
+        loadNewerMessages();
+      }
       setNewMessagesCount((prev) => {
         if (prev > 0 && activeConvIdRef.current) {
-          wsService.markSeen(activeConvIdRef.current);
+          markConversationAsRead(activeConvIdRef.current);
         }
         return 0;
       });
@@ -1115,7 +1305,7 @@ export const Chat = () => {
     if (scrollTop < 50 && hasMoreRef.current && !loadingOlderRef.current) {
       loadOlderMessages();
     }
-  }, [loadOlderMessages]);
+  }, [loadOlderMessages, loadNewerMessages, markConversationAsRead]);
 
   const buildOptimisticReply = (replyTarget) => {
     if (!replyTarget) return null;
@@ -1496,6 +1686,173 @@ export const Chat = () => {
     }
   }, [scrollToBottom, showToast]);
 
+  const uploadVideoWithMeta = useCallback(async (currentId, clientMsgId, entry) => {
+    const abortController = new AbortController();
+    entry.abortController = abortController;
+    pendingVideoUploadsRef.current.set(clientMsgId, entry);
+
+    activeVideoUploadsCountRef.current += 1;
+    const clearBusy = markBusy();
+    try {
+      const res = await chatService.sendVideoMessage(currentId, entry.file, {
+        clientMessageId: clientMsgId,
+        replyToId: entry.replyToId,
+        durationSeconds: entry.durationSeconds,
+        width: entry.width,
+        height: entry.height,
+        thumbnailBlob: entry.thumbnailBlob,
+        uploadSource: entry.uploadSource || 'gallery',
+        abortSignal: abortController.signal,
+        onProgress: (pct) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.client_message_id === clientMsgId ? { ...m, uploadProgress: pct } : m
+            )
+          );
+        },
+      });
+      if (res?.success && activeConvIdRef.current === currentId) {
+        setMessages((prev) => {
+          const merged = filterUnexpiredMessages(mergeMessages(prev, [res.message]));
+          cacheSet(`conv_msgs_${currentId}`, merged, 60);
+          return merged;
+        });
+        pendingVideoUploadsRef.current.delete(clientMsgId);
+        setTimeout(() => {
+          if (entry.localPreviewUrl) try { URL.revokeObjectURL(entry.localPreviewUrl); } catch (_) {}
+          if (entry.localThumbUrl) try { URL.revokeObjectURL(entry.localThumbUrl); } catch (_) {}
+        }, 1500);
+      }
+    } catch (err) {
+      const isCancelled = err?.name === 'AbortError';
+      if (isCancelled) {
+        setMessages((prev) => {
+          const filtered = prev.filter((m) => m.client_message_id !== clientMsgId);
+          cacheSet(`conv_msgs_${currentId}`, filtered, 60);
+          return filtered;
+        });
+        pendingVideoUploadsRef.current.delete(clientMsgId);
+        if (entry.localPreviewUrl) try { URL.revokeObjectURL(entry.localPreviewUrl); } catch (_) {}
+        if (entry.localThumbUrl) try { URL.revokeObjectURL(entry.localThumbUrl); } catch (_) {}
+      } else {
+        setMessages((prev) => {
+          const updated = prev.map((m) =>
+            m.client_message_id === clientMsgId
+              ? { ...m, status: 'failed', uploadError: err?.message || 'Upload failed' }
+              : m
+          );
+          cacheSet(`conv_msgs_${currentId}`, updated, 60);
+          return updated;
+        });
+        showToast(err?.message || 'Failed to upload video. Tap Retry.', 'error');
+      }
+    } finally {
+      activeVideoUploadsCountRef.current = Math.max(0, activeVideoUploadsCountRef.current - 1);
+      clearBusy();
+    }
+  }, [showToast]);
+
+  const handleSendVideo = useCallback(async (file, source = 'gallery') => {
+    const currentId = activeConvIdRef.current;
+    if (!currentId || !file) return;
+
+    if (activeVideoUploadsCountRef.current >= 2) {
+      showToast('Please wait for an active video upload to finish before starting another.', 'info');
+      return;
+    }
+
+    const validation = validateVideoFile(file, { source });
+    if (!validation.valid) {
+      showToast(validation.error, 'error');
+      return;
+    }
+
+    let meta;
+    try {
+      meta = await extractVideoMetadataAndThumbnail(file, { source });
+    } catch (err) {
+      showToast(err?.message || 'Invalid video file.', 'error');
+      return;
+    }
+
+    const clientMsgId = `vid-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const replyTarget = replyingToRef.current;
+    const replyToId = replyTarget?.id && !String(replyTarget.id).startsWith('temp-') ? replyTarget.id : null;
+    const localPreviewUrl = URL.createObjectURL(file);
+    const localThumbUrl = meta.thumbnailBlob ? URL.createObjectURL(meta.thumbnailBlob) : null;
+
+    const optimisticVideoMsg = {
+      id: `temp-${clientMsgId}`,
+      client_message_id: clientMsgId,
+      conversation_id: Number(currentId),
+      sender_profile_id: profileRef.current?.profile_id,
+      sender_display_name: profileRef.current?.display_name,
+      content: '',
+      message_type: 'video',
+      local_preview_url: localPreviewUrl,
+      local_thumb_url: localThumbUrl,
+      video_width: meta.width,
+      video_height: meta.height,
+      duration_seconds: meta.durationSeconds,
+      file_size: file.size,
+      uploadProgress: 0,
+      status: 'sending',
+      created_at: new Date().toISOString(),
+      reply_to_id: replyToId,
+      reply_to_details: buildOptimisticReply(replyTarget),
+    };
+
+    setMessages((prev) => {
+      const updated = [...prev, optimisticVideoMsg];
+      cacheSet(`conv_msgs_${currentId}`, updated, 60);
+      return updated;
+    });
+    setReplyingTo(null);
+    requestAnimationFrame(() => {
+      scrollToBottom('smooth');
+      setTimeout(() => scrollToBottom('smooth'), 50);
+    });
+
+    await uploadVideoWithMeta(currentId, clientMsgId, {
+      file,
+      durationSeconds: meta.durationSeconds,
+      width: meta.width,
+      height: meta.height,
+      thumbnailBlob: meta.thumbnailBlob,
+      uploadSource: source,
+      replyToId,
+      localPreviewUrl,
+      localThumbUrl,
+    });
+  }, [scrollToBottom, showToast, uploadVideoWithMeta]);
+
+  const handleCancelVideoUpload = useCallback((msg) => {
+    const entry = msg?.client_message_id
+      ? pendingVideoUploadsRef.current.get(msg.client_message_id)
+      : null;
+    if (entry?.abortController) {
+      entry.abortController.abort();
+    }
+  }, []);
+
+  const handleRetryVideo = useCallback((failedMsg) => {
+    const currentId = activeConvIdRef.current;
+    const clientMsgId = failedMsg?.client_message_id;
+    const entry = clientMsgId ? pendingVideoUploadsRef.current.get(clientMsgId) : null;
+    if (!entry) {
+      showToast('Video file is no longer available. Please select again.', 'error');
+      return;
+    }
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.client_message_id === clientMsgId
+          ? { ...m, status: 'sending', uploadProgress: 0, uploadError: null }
+          : m
+      )
+    );
+    uploadVideoWithMeta(currentId, clientMsgId, entry);
+  }, [showToast, uploadVideoWithMeta]);
+
   const sendImageFile = useCallback(async (file, existingClientMsgId = null) => {
     const currentId = activeConvIdRef.current;
     if (!currentId || !file) return;
@@ -1693,11 +2050,14 @@ export const Chat = () => {
   }, []);
 
   const handleScrollBottomClick = useCallback(() => {
+    if (hasMoreNewerRef.current) {
+      loadNewerMessages();
+    }
     scrollToBottom('smooth');
     if (activeConvIdRef.current) {
-      wsService.markSeen(activeConvIdRef.current);
+      markConversationAsRead(activeConvIdRef.current);
     }
-  }, [scrollToBottom]);
+  }, [scrollToBottom, loadNewerMessages, markConversationAsRead]);
   const handleComposerError = useCallback((msg) => showToast(msg, 'error'), [showToast]);
 
   const otherUser = conversation?.other_participant;
@@ -1757,6 +2117,7 @@ export const Chat = () => {
         loadingOlder={loadingOlder}
         isLoading={isLoading}
         isPositionReady={isPositionReady}
+        retentionEnabled={retentionEnabled}
         messages={messages}
         unreadBannerInfo={unreadBannerInfo}
         otherUser={otherUser}
@@ -1769,6 +2130,8 @@ export const Chat = () => {
         handleCancelEdit={handleCancelEdit}
         handleRetry={handleRetry}
         handleRetryImage={handleRetryImage}
+        handleRetryVideo={handleRetryVideo}
+        handleCancelVideoUpload={handleCancelVideoUpload}
         setViewerMessage={setViewerMessage}
         formatMessageTime={formatMessageTime}
         onThreeDotClick={handleThreeDotClick}
@@ -1810,6 +2173,7 @@ export const Chat = () => {
         onCancelReply={handleCancelReply}
         onSendText={handleSendText}
         onSendImage={sendImageFile}
+        onSendVideo={handleSendVideo}
         onSendVoice={handleSendVoiceMessage}
         onError={handleComposerError}
         onOpenGifts={handleOpenGifts}
@@ -1845,6 +2209,29 @@ export const Chat = () => {
               <span>Copy</span>
             </button>
           )}
+
+          {!activeMenuMessage.is_deleted &&
+            ['image', 'video', 'voice'].includes(activeMenuMessage.message_type) &&
+            activeMenuMessage.status !== 'sending' &&
+            activeMenuMessage.status !== 'failed' && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = activeMenuMessage;
+                  setActiveMenuMessage(null);
+                  setMenuPosition(null);
+                  try {
+                    await downloadMessageMedia(target);
+                  } catch (err) {
+                    showToast(err?.message || 'Download failed.', 'error');
+                  }
+                }}
+                className="w-full px-3.5 py-2.5 text-left hover:bg-[#9880D9]/15 flex items-center gap-2.5 cursor-pointer transition-colors"
+              >
+                <Download className="w-4 h-4 text-[#7960BC] dark:text-[#9880D9]" />
+                <span>Download</span>
+              </button>
+            )}
 
           {activeMenuMessage.sender_profile_id === profile?.profile_id &&
             activeMenuMessage.message_type === 'text' &&

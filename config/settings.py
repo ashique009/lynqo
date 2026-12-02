@@ -208,6 +208,11 @@ TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
 
+# 48-Hour Message Retention Policy (both disabled by default until explicitly approved)
+MESSAGE_RETENTION_FILTER_ENABLED = os.getenv('MESSAGE_RETENTION_FILTER_ENABLED', 'False').lower() in ('true', '1', 't')
+ENABLE_MESSAGE_RETENTION_CLEANUP = os.getenv('ENABLE_MESSAGE_RETENTION_CLEANUP', 'False').lower() in ('true', '1', 't')
+MESSAGE_RETENTION_INTERVAL_SECONDS = int(os.getenv('MESSAGE_RETENTION_INTERVAL_SECONDS', '300'))
+
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / "staticfiles"
 

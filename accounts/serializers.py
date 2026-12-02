@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.utils import timezone
 from datetime import timedelta
-from .models import Profile, ConnectRequest, Conversation, Message, User
+from .models import Profile, ConnectRequest, Conversation, Message, User, get_message_retention_cutoff, is_retention_filtering_enabled
 from .validators import validate_and_sanitize_image
 
 
@@ -116,7 +116,7 @@ def format_reply_to_details(orig, user=None):
     sender_pid = sender_profile.profile_id if sender_profile else (sender.username if sender else '')
     sender_dname = sender_profile.display_name if sender_profile else (sender.username if sender else '')
 
-    is_del = getattr(orig, 'is_deleted', False)
+    is_del = getattr(orig, 'is_deleted', False) or (hasattr(orig, 'is_expired') and orig.is_expired())
     if not is_del and user and user.is_authenticated:
         if hasattr(orig, 'prefetched_deleted_for'):
             is_del = user in orig.prefetched_deleted_for
@@ -141,6 +141,8 @@ def format_reply_to_details(orig, user=None):
     thumb_url = None
     if orig.message_type == 'image':
         thumb_url = f"/api/auth/conversations/{orig.conversation_id}/messages/{orig.id}/image/?thumb=1"
+    elif orig.message_type == 'video':
+        thumb_url = f"/api/auth/conversations/{orig.conversation_id}/messages/{orig.id}/video/?thumb=1"
 
     return {
         'id': orig.id,
@@ -161,6 +163,7 @@ class MessageSerializer(serializers.ModelSerializer):
     client_message_id = serializers.CharField(required=False, allow_null=True)
     audio_url = serializers.SerializerMethodField()
     image_url = serializers.SerializerMethodField()
+    video_url = serializers.SerializerMethodField()
     thumbnail_url = serializers.SerializerMethodField()
     reply_to_id = serializers.IntegerField(source='reply_to.id', read_only=True, allow_null=True)
     reply_to_details = serializers.SerializerMethodField()
@@ -170,13 +173,16 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'client_message_id', 'conversation_id',
             'sender_profile_id', 'sender_display_name',
-            'content', 'message_type', 'metadata', 'audio_url', 'image_url', 'thumbnail_url',
+            'content', 'message_type', 'metadata', 'audio_url', 'image_url', 'video_url', 'thumbnail_url',
             'reply_to_id', 'reply_to_details',
-            'image_width', 'image_height', 'duration_seconds',
-            'file_size', 'audio_format',
+            'image_width', 'image_height', 'video_width', 'video_height', 'video_format',
+            'duration_seconds', 'file_size', 'audio_format',
             'status', 'is_read', 'is_edited', 'is_deleted', 'created_at'
         ]
-        read_only_fields = ['id', 'status', 'is_read', 'is_edited', 'is_deleted', 'created_at', 'audio_url', 'image_url', 'thumbnail_url', 'reply_to_id', 'reply_to_details']
+        read_only_fields = [
+            'id', 'status', 'is_read', 'is_edited', 'is_deleted', 'created_at',
+            'audio_url', 'image_url', 'video_url', 'thumbnail_url', 'reply_to_id', 'reply_to_details'
+        ]
 
     def get_sender_profile_id(self, obj):
         profile = getattr(obj.sender, 'profile', None)
@@ -200,11 +206,20 @@ class MessageSerializer(serializers.ModelSerializer):
             return f"/api/auth/conversations/{obj.conversation_id}/messages/{obj.id}/image/"
         return None
 
+    def get_video_url(self, obj):
+        if getattr(obj, 'is_deleted', False):
+            return None
+        if obj.message_type == 'video' and (obj.video_file or obj.video_storage_id):
+            return f"/api/auth/conversations/{obj.conversation_id}/messages/{obj.id}/video/"
+        return None
+
     def get_thumbnail_url(self, obj):
         if getattr(obj, 'is_deleted', False):
             return None
         if obj.message_type == 'image' and (obj.image_thumbnail or obj.image_thumbnail_id or obj.image_file or obj.image_storage_id):
             return f"/api/auth/conversations/{obj.conversation_id}/messages/{obj.id}/image/?thumb=1"
+        if obj.message_type == 'video' and (obj.video_thumbnail or obj.video_thumbnail_id or obj.video_file or obj.video_storage_id):
+            return f"/api/auth/conversations/{obj.conversation_id}/messages/{obj.id}/video/?thumb=1"
         return None
 
     def get_reply_to_details(self, obj):
@@ -220,6 +235,7 @@ class MessageSerializer(serializers.ModelSerializer):
             data['content'] = ''
             data['audio_url'] = None
             data['image_url'] = None
+            data['video_url'] = None
             data['thumbnail_url'] = None
         return data
 
@@ -242,7 +258,10 @@ class ConversationSerializer(serializers.ModelSerializer):
         if hasattr(obj, 'prefetched_last_message'):
             last_msg = obj.prefetched_last_message
         else:
-            last_msg = obj.messages.order_by('-created_at').first()
+            qs = obj.messages
+            if is_retention_filtering_enabled():
+                qs = qs.filter(created_at__gt=get_message_retention_cutoff())
+            last_msg = qs.order_by('-created_at').first()
         if last_msg:
             return MessageSerializer(last_msg).data
         return None
@@ -251,4 +270,7 @@ class ConversationSerializer(serializers.ModelSerializer):
         if hasattr(obj, 'annotated_unread_count'):
             return obj.annotated_unread_count
         user = self.context.get('request').user
-        return obj.messages.filter(is_read=False).exclude(sender=user).count()
+        qs = obj.messages.filter(is_read=False)
+        if is_retention_filtering_enabled():
+            qs = qs.filter(created_at__gt=get_message_retention_cutoff())
+        return qs.exclude(sender=user).count()

@@ -9,7 +9,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.core.cache import cache
-from .models import ProfileSession, Conversation, Message, ConnectRequest, User
+from .models import ProfileSession, Conversation, Message, ConnectRequest, User, get_message_retention_cutoff, is_retention_filtering_enabled
 
 
 def add_user_channel(user_id, channel_name):
@@ -609,6 +609,14 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             'message_ids': event['message_ids'],
         })
 
+    async def broadcast_messages_expired(self, event):
+        await self.send_json({
+            'type': 'messages_expired',
+            'conversation_id': event['conversation_id'],
+            'expired_before': event['expired_before'],
+            'expired_message_ids': event.get('expired_message_ids', []),
+        })
+
     async def user_presence_update(self, event):
         await self.send_json({
             'type': 'presence_update',
@@ -904,8 +912,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         qs = Message.objects.filter(
             conversation_id=conv_id,
             id__in=message_ids,
-            status='sent'
+            status='sent',
         ).exclude(sender=self.user)
+        if is_retention_filtering_enabled():
+            qs = qs.filter(created_at__gt=get_message_retention_cutoff())
         delivered_ids = list(qs.values_list('id', flat=True))
         if delivered_ids:
             qs.update(status='delivered')
@@ -919,10 +929,13 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 other_user_id = conv.participant_2_id if conv.participant_1_id == self.user.id else conv.participant_1_id
             except (Conversation.DoesNotExist, ValueError):
                 return 0, None
-        count = Message.objects.filter(
+        qs = Message.objects.filter(
             conversation_id=conv_id,
-            status__in=['sent', 'delivered']
-        ).exclude(sender=self.user).update(status='seen', is_read=True)
+            status__in=['sent', 'delivered'],
+        ).exclude(sender=self.user)
+        if is_retention_filtering_enabled():
+            qs = qs.filter(created_at__gt=get_message_retention_cutoff())
+        count = qs.update(status='seen', is_read=True)
         return count, other_user_id
 
     @database_sync_to_async
@@ -938,6 +951,12 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         sender_profile = getattr(msg.sender, 'profile', None)
         from .serializers import format_reply_to_details
         reply_to_details = format_reply_to_details(getattr(msg, 'reply_to', None), user=getattr(self, 'user', None))
+        msg_type = getattr(msg, 'message_type', 'text')
+        thumb_url = None
+        if msg_type == 'image':
+            thumb_url = f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/?thumb=1"
+        elif msg_type == 'video':
+            thumb_url = f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/video/?thumb=1"
         return {
             'id': msg.id,
             'client_message_id': msg.client_message_id,
@@ -945,15 +964,19 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             'sender_profile_id': sender_profile.profile_id if sender_profile else msg.sender.username,
             'sender_display_name': sender_profile.display_name if sender_profile else msg.sender.username,
             'content': msg.content,
-            'message_type': getattr(msg, 'message_type', 'text'),
+            'message_type': msg_type,
             'metadata': getattr(msg, 'metadata', None) or {},
-            'audio_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/audio/" if getattr(msg, 'message_type', 'text') == 'voice' else None,
-            'image_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/" if getattr(msg, 'message_type', 'text') == 'image' else None,
-            'thumbnail_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/?thumb=1" if getattr(msg, 'message_type', 'text') == 'image' else None,
+            'audio_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/audio/" if msg_type == 'voice' else None,
+            'image_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/image/" if msg_type == 'image' else None,
+            'video_url': f"/api/auth/conversations/{msg.conversation_id}/messages/{msg.id}/video/" if msg_type == 'video' else None,
+            'thumbnail_url': thumb_url,
             'reply_to_id': getattr(msg, 'reply_to_id', None),
             'reply_to_details': reply_to_details,
             'image_width': getattr(msg, 'image_width', None),
             'image_height': getattr(msg, 'image_height', None),
+            'video_width': getattr(msg, 'video_width', None),
+            'video_height': getattr(msg, 'video_height', None),
+            'video_format': getattr(msg, 'video_format', None),
             'duration_seconds': getattr(msg, 'duration_seconds', None),
             'file_size': getattr(msg, 'file_size', None),
             'audio_format': getattr(msg, 'audio_format', None),

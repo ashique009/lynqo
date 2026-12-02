@@ -1,12 +1,16 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import {
   Send, Mic, Lock, Trash2, Pause, Play, Image as ImageIcon, Camera, Plus, Gift
 } from 'lucide-react';
 import { wsService } from '../../services/websocketService';
 import useVoiceRecorder from '../../hooks/useVoiceRecorder';
-import CameraCaptureModal from '../CameraCaptureModal';
 import { ReplyPreview } from './ReplyPreview';
 import { prefetchGiftDrawer } from '../../utils/prefetch';
+import { isVideoFile } from '../../utils/cameraGesture';
+import { validateVideoFile } from '../../utils/videoUtils';
+
+const CameraCaptureModal = lazy(() => import('../CameraCaptureModal'));
+const MediaPreviewModal = lazy(() => import('../MediaPreviewModal'));
 
 const formatRecordingTime = (sec) => {
   if (!sec || isNaN(sec)) return '0:00';
@@ -23,6 +27,7 @@ export const MessageComposer = React.memo(({
   onCancelReply,
   onSendText,
   onSendImage,
+  onSendVideo,
   onSendVoice,
   onError,
   onOpenGifts,
@@ -33,6 +38,7 @@ export const MessageComposer = React.memo(({
   const [isTyping, setIsTyping] = useState(false);
   const [isAttachMenuOpen, setIsAttachMenuOpen] = useState(false);
   const [isCameraModalOpen, setIsCameraModalOpen] = useState(false);
+  const [pendingPreviewFile, setPendingPreviewFile] = useState(null);
 
   const imageInputRef = useRef(null);
   const attachMenuRef = useRef(null);
@@ -153,14 +159,43 @@ export const MessageComposer = React.memo(({
     }
   };
 
-  const handleImageInputChange = (e) => {
+  const handleGalleryInputChange = (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    for (const f of files) {
-      onSendImage(f);
+
+    if (files.length === 1) {
+      const f = files[0];
+      if (isVideoFile(f)) {
+        const check = validateVideoFile(f);
+        if (!check.valid) {
+          onError?.(check.error);
+          if (imageInputRef.current) imageInputRef.current.value = '';
+          return;
+        }
+      }
+      setPendingPreviewFile(f);
+    } else {
+      for (const f of files) {
+        if (isVideoFile(f)) {
+          onSendVideo?.(f, 'gallery');
+        } else {
+          onSendImage(f);
+        }
+      }
     }
+
     if (imageInputRef.current) {
       imageInputRef.current.value = '';
+    }
+  };
+
+  const handleConfirmPreviewSend = (file) => {
+    setPendingPreviewFile(null);
+    if (!file) return;
+    if (isVideoFile(file)) {
+      onSendVideo?.(file, 'gallery');
+    } else {
+      onSendImage(file);
     }
   };
 
@@ -337,7 +372,7 @@ export const MessageComposer = React.memo(({
                       <div className="w-8 h-8 rounded-full bg-[#F472B6]/20 text-[#D4537E] dark:text-[#F9A8D4] flex items-center justify-center shrink-0">
                         <Camera className="w-[18px] h-[18px]" />
                       </div>
-                      <span>Take Photo</span>
+                      <span>Camera</span>
                     </button>
                   </div>
                 )}
@@ -346,9 +381,9 @@ export const MessageComposer = React.memo(({
               <input
                 ref={imageInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                accept="image/jpeg,image/png,image/webp,image/heic,image/heif,video/mp4,video/quicktime,video/webm,video/x-m4v,video/*"
                 multiple
-                onChange={handleImageInputChange}
+                onChange={handleGalleryInputChange}
                 className="hidden"
               />
 
@@ -406,12 +441,28 @@ export const MessageComposer = React.memo(({
         </div>
       </div>
 
-      {/* Live Camera Capture Modal */}
-      <CameraCaptureModal
-        isOpen={isCameraModalOpen}
-        onClose={() => setIsCameraModalOpen(false)}
-        onCapture={(capturedFile) => onSendImage(capturedFile)}
-      />
+      {/* Lazy-loaded Live Camera Capture Modal (Tap for Photo, Hold for Video) */}
+      {isCameraModalOpen && (
+        <Suspense fallback={null}>
+          <CameraCaptureModal
+            isOpen={isCameraModalOpen}
+            onClose={() => setIsCameraModalOpen(false)}
+            onCapture={(capturedFile) => onSendImage(capturedFile)}
+            onCaptureVideo={(capturedVideo) => onSendVideo?.(capturedVideo, 'camera')}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy-loaded Unified Gallery Preview Modal */}
+      {pendingPreviewFile && (
+        <Suspense fallback={null}>
+          <MediaPreviewModal
+            file={pendingPreviewFile}
+            onCancel={() => setPendingPreviewFile(null)}
+            onSend={handleConfirmPreviewSend}
+          />
+        </Suspense>
+      )}
     </>
   );
 });

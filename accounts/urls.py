@@ -6,9 +6,10 @@ from .views import (
     ProfileSearchView, SendConnectRequestView, IncomingRequestsView,
     OutgoingRequestsView, AcceptConnectRequestView, DeclineConnectRequestView,
     CancelConnectRequestView, ConnectedProfilesView,
-    ConversationListView, ConversationDetailView, MessageListView,
+    ConversationListView, ConversationDetailView, ConversationMarkReadView, MessageListView,
     SendMessageView, ImageMessageUploadView, ImageMessageMediaView,
     VoiceMessageUploadView, VoiceMessageAudioView,
+    VideoMessageSignView, VideoMessageCompleteView, VideoMessageUploadView, VideoMessageMediaView,
     MessageEditView, MessageDeleteView
 )
 
@@ -39,12 +40,17 @@ urlpatterns = [
     # Conversations & Messaging
     path('conversations/', ConversationListView.as_view(), name='conversation-list'),
     path('conversations/<int:conversation_id>/', ConversationDetailView.as_view(), name='conversation-detail'),
+    path('conversations/<int:conversation_id>/mark-read/', ConversationMarkReadView.as_view(), name='conversation-mark-read'),
     path('conversations/<int:conversation_id>/messages/', MessageListView.as_view(), name='conversation-messages'),
     path('conversations/<int:conversation_id>/messages/send/', SendMessageView.as_view(), name='conversation-send-message'),
     path('conversations/<int:conversation_id>/messages/image/', ImageMessageUploadView.as_view(), name='conversation-image-upload'),
     path('conversations/<int:conversation_id>/messages/<int:message_id>/image/', ImageMessageMediaView.as_view(), name='conversation-image-media'),
     path('conversations/<int:conversation_id>/messages/voice/', VoiceMessageUploadView.as_view(), name='conversation-voice-upload'),
     path('conversations/<int:conversation_id>/messages/<int:message_id>/audio/', VoiceMessageAudioView.as_view(), name='conversation-voice-audio'),
+    path('conversations/<int:conversation_id>/messages/video/sign/', VideoMessageSignView.as_view(), name='conversation-video-sign'),
+    path('conversations/<int:conversation_id>/messages/video/complete/', VideoMessageCompleteView.as_view(), name='conversation-video-complete'),
+    path('conversations/<int:conversation_id>/messages/video/', VideoMessageUploadView.as_view(), name='conversation-video-upload'),
+    path('conversations/<int:conversation_id>/messages/<int:message_id>/video/', VideoMessageMediaView.as_view(), name='conversation-video-media'),
     path('conversations/<int:conversation_id>/messages/<int:message_id>/edit/', MessageEditView.as_view(), name='conversation-message-edit'),
     path('conversations/<int:conversation_id>/messages/<int:message_id>/delete/', MessageDeleteView.as_view(), name='conversation-message-delete'),
     path('conversations/<int:conversation_id>/messages/<int:message_id>/', MessageEditView.as_view(), name='conversation-message-action'),

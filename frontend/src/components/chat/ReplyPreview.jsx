@@ -61,15 +61,17 @@ export const ReplyPreview = React.memo(({ replyingTo, currentProfileId, onCancel
               replyingTo.content ||
               (replyingTo.message_type === 'image'
                 ? 'Photo'
+                : replyingTo.message_type === 'video'
+                ? `Video ${replyingTo.duration_seconds ? `(${replyingTo.duration_seconds}s)` : ''}`
                 : replyingTo.message_type === 'voice'
                 ? `Voice message ${replyingTo.duration_seconds ? `(${replyingTo.duration_seconds}s)` : ''}`
                 : 'Message')
             )}
           </div>
         </div>
-        {(replyingTo.thumbnail_url || replyingTo.image_url || replyingTo.local_preview_url) && !replyingTo.is_deleted && (
+        {(replyingTo.thumbnail_url || replyingTo.local_thumb_url || replyingTo.image_url || replyingTo.local_preview_url) && !replyingTo.is_deleted && (
           <AuthenticatedReplyThumbnail
-            rawUrl={replyingTo.thumbnail_url || replyingTo.image_url || replyingTo.local_preview_url}
+            rawUrl={replyingTo.thumbnail_url || replyingTo.local_thumb_url || replyingTo.image_url || (replyingTo.message_type === 'image' ? replyingTo.local_preview_url : null)}
           />
         )}
       </div>
